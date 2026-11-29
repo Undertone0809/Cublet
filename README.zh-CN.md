@@ -6,7 +6,7 @@
 
 Cublet 是一款开源 macOS 磁盘空间分析工具。通过可视化地图查看占用，对比历史扫描，检查应用和关联文件，也可以在你授权后，让 Agent 使用本机清理工具。
 
-[下载 macOS 版](https://cublet.cc/#download) · [发布文章](https://cublet.cc/blog/mac-disk-space/) · [安装与帮助](https://cublet.cc/help/) · [版本记录](https://cublet.cc/changelog/)
+[下载 macOS 版](https://cublet.cc/zh/#download) · [MCP 接入指南](https://cublet.cc/zh/mcp-disk-cleaner/) · [APFS 基准测试](https://cublet.cc/zh/benchmarks/agent-mcp-vs-shell-cleanup/) · [APFS 空间排查](https://cublet.cc/zh/guides/mac-deleted-files-no-space/) · [工具对比](https://cublet.cc/zh/compare/daisydisk-vs-cublet/) · [安装与帮助](https://cublet.cc/help/) · [版本记录](https://cublet.cc/changelog/)
 
 ![Cublet 原生开发版窗口中的磁盘占用矩形树图，使用模拟数据](https://cublet.cc/images/cublet-launch-banner.webp)
 
@@ -40,7 +40,7 @@ Cublet Cleaner 通过 **Model Context Protocol（MCP，模型上下文协议）*
 
 建立连接不等于授权删除。执行前需要授权具体任务与准确范围。构建缓存回收会永久删除符合条件的产物，后续构建需要重新生成。如果设置选择了废纸篓，这些工具会报告清理模式冲突。应用卸载支持所选的永久删除或废纸篓模式，并要求明确授权具体项目。
 
-扫描与历史保存在 Mac 本机。MCP 在本机运行，但返回给 Agent 的路径、元数据和回执可能由其所选 AI 服务商处理。详见 [MCP 连接说明](https://cublet.cc/help/#mcp)与[隐私说明](https://cublet.cc/privacy/)。
+扫描与历史保存在 Mac 本机。MCP 在本机运行，但返回给 Agent 的路径、元数据和回执可能由其所选 AI 服务商处理。详见 [MCP 接入指南与 stdio 配置](https://cublet.cc/zh/mcp-disk-cleaner/)与[隐私说明](https://cublet.cc/privacy/)。
 
 ### 检查应用与关联文件
 
@@ -96,9 +96,17 @@ Rust 核心使用 macOS 批量元数据读取、有界工作线程与本机 SQLi
 
 ## 安装
 
-从[官方下载页](https://cublet.cc/#download)选择 Apple 芯片或 Intel 版 DMG，打开后将 Cublet 移入「应用程序」。如果不确定版本，可以在 **Apple 菜单 → 关于本机**查看芯片。Cublet 需要 macOS 13 或更高版本。
+### Homebrew Cask（推荐）
 
-按应用引导设置磁盘访问权限。完全磁盘访问权限位于**系统设置 → 隐私与安全性 → 完全磁盘访问权限**；如果 macOS 提示，请重新打开 Cublet。详见[安装与故障排查](https://cublet.cc/help/)。
+```sh
+brew install --cask undertone0809/tap/cublet
+```
+
+### 已签名公证 DMG 安装包
+
+从[官方下载页](https://cublet.cc/zh/#download)选择 Apple 芯片或 Intel 版 DMG，打开后将 Cublet 移入「应用程序」。如果不确定版本，可以在 **Apple 菜单 → 关于本机**查看芯片。Cublet 需要 macOS 13 或更高版本。
+
+按应用引导设置磁盘访问权限。完全磁盘访问权限位于**系统设置 → 隐私与安全性 → 完全磁盘访问权限**；如果 macOS 提示，请重新打开 Cublet。详见[安装与故障排查](https://cublet.cc/help/) · [APFS 可用空间排查](https://cublet.cc/zh/guides/mac-deleted-files-no-space/) · [多 Worktree Rust target/ 清理](https://cublet.cc/zh/guides/rust-target-git-worktree-cleanup/)。
 
 ## 在 macOS 上构建
 

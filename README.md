@@ -6,7 +6,7 @@
 
 Cublet is an open-source disk space analyzer for macOS. Explore storage visually, compare saved scans, review applications and their related files, or connect your Agent to local cleanup tools with your authorization.
 
-[Download for macOS](https://cublet.cc/#download) · [Launch article](https://cublet.cc/blog/mac-disk-space/) · [Install & help](https://cublet.cc/help/) · [Release notes](https://cublet.cc/changelog/)
+[Download for macOS](https://cublet.cc/#download) · [MCP setup](https://cublet.cc/mcp-disk-cleaner/) · [Benchmarks](https://cublet.cc/benchmarks/agent-mcp-vs-shell-cleanup/) · [APFS guide](https://cublet.cc/guides/apfs-purgeable-space/) · [Launch article](https://cublet.cc/blog/mac-disk-space/) · [Install & help](https://cublet.cc/help/) · [Release notes](https://cublet.cc/changelog/)
 
 ![Cublet disk usage treemap in a native development app window with synthetic data](https://cublet.cc/images/cublet-launch-banner.webp)
 
@@ -42,7 +42,7 @@ To connect, open **AI connections → Connection instructions** in the desktop a
 
 Connecting does not authorize deletion. Authorize the task and exact scope before execution. Build-cache recovery permanently removes eligible outputs, which future builds must regenerate. If Settings selects Trash, these tools report a cleanup-mode conflict. Application uninstall supports the selected permanent or Trash mode and requires explicitly authorized items.
 
-Scans and their history stay on your Mac. MCP runs locally, but paths, metadata and receipts returned to your Agent may be processed by its chosen AI provider. See [MCP setup](https://cublet.cc/help/#mcp) and [privacy information](https://cublet.cc/privacy/).
+Scans and their history stay on your Mac. MCP runs locally, but paths, metadata and receipts returned to your Agent may be processed by its chosen AI provider. See the [MCP setup guide & stdio JSON config](https://cublet.cc/mcp-disk-cleaner/) and [privacy information](https://cublet.cc/privacy/).
 
 ### Review applications and related files
 
@@ -98,9 +98,17 @@ Medians of five cache lifecycles per fixture, measured on one Mac running macOS 
 
 ## Install
 
+### Homebrew Cask (Recommended)
+
+```sh
+brew install --cask undertone0809/tap/cublet
+```
+
+### Signed DMG Installer
+
 Download the Apple Silicon or Intel DMG from the [official download page](https://cublet.cc/#download), open it, and move Cublet to Applications. Check **Apple menu → About This Mac** if you are unsure which build to choose. Cublet requires macOS 13 or later.
 
-Follow the app’s disk-access guidance. Full Disk Access is managed in **System Settings → Privacy & Security → Full Disk Access**; reopen Cublet if macOS requests it. [Installation and troubleshooting](https://cublet.cc/help/).
+Follow the app’s disk-access guidance. Full Disk Access is managed in **System Settings → Privacy & Security → Full Disk Access**; reopen Cublet if macOS requests it. [Installation and troubleshooting](https://cublet.cc/help/) · [APFS purgeable space guide](https://cublet.cc/guides/apfs-purgeable-space/) · [Rust target/ & Git worktree guide](https://cublet.cc/guides/rust-target-git-worktree-cleanup/).
 
 ## Build on macOS
 
