@@ -15,12 +15,16 @@ const {createDiskPermissions} = require('./permissions.cjs');
 const {createAppIconStore} = require('./app-icons.cjs');
 const { createApplicationService } = require('./application-service.cjs');
 const { createUninstallInventory } = require('./uninstall-inventory.cjs');
+const { createRendererBoundary } = require('./renderer-boundary.cjs');
 const diskPermissions = createDiskPermissions({app, shell});
 const appIcons = createAppIconStore({app, nativeImage});
 const appUninstaller = createApplicationService({ app, shell, invokeNative: invokeCore });
 const uninstallInventory = createUninstallInventory(app);
 const entryActions = createEntryActions({ shell });
 const appMeasurements = new Map();
+const appIndex = path.join(__dirname, '..', 'dist', 'index.html');
+const developmentUrl = app.isPackaged ? undefined : process.env.ELECTRON_START_URL;
+const rendererBoundary = createRendererBoundary(developmentUrl || pathToFileURL(appIndex).href, Boolean(developmentUrl));
 
 const RPC_METHODS = new Set([
   'get_agent_activity', 'get_agent_scan_history',
@@ -211,12 +215,11 @@ function createWindow() {
     },
   });
 
-  mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
-  const startUrl = process.env.ELECTRON_START_URL;
-  if (app.isPackaged || !startUrl) {
-    mainWindow.loadFile(path.join(__dirname, '..', 'dist', 'index.html'));
+  rendererBoundary.guardNavigation(mainWindow.webContents);
+  if (!developmentUrl) {
+    mainWindow.loadFile(appIndex);
   } else {
-    mainWindow.loadURL(startUrl);
+    mainWindow.loadURL(developmentUrl);
   }
   mainWindow.on('closed', () => {
     mainWindow = undefined;
@@ -224,29 +227,15 @@ function createWindow() {
   });
 }
 
-function checkUninstallSender(event) {
-  const contents = mainWindow?.webContents;
-  const frame = event.senderFrame;
-  if (!contents || event.sender !== contents || !frame || frame !== contents.mainFrame) {
-    throw new Error('Invalid uninstall request origin');
-  }
-  const devUrl = process.env.ELECTRON_START_URL;
-  const expectedFile = pathToFileURL(path.join(__dirname, '..', 'dist', 'index.html')).href;
-  if (app.isPackaged || !devUrl) {
-    if (frame.url !== expectedFile) throw new Error('Invalid uninstall request origin');
-  } else if (new URL(frame.url).origin !== new URL(devUrl).origin) {
-    throw new Error('Invalid uninstall request origin');
-  }
-}
-
 ipcMain.handle('updates:command', (event, command) => {
-  checkUninstallSender(event);
+  rendererBoundary.requireSender(event, mainWindow?.webContents);
   if (!updateController || !['state', 'check', 'download', 'install'].includes(command)) throw new Error('Invalid update command');
   if (command === 'state') return updateController.snapshot();
   return updateController[command]();
 });
 
 function handleCoreRequest(event, request) {
+  rendererBoundary.requireSender(event, mainWindow?.webContents);
   if (!request || typeof request.method !== 'string' || !(RPC_METHODS.has(request.method) || ['get_agent_connection', 'copy_agent_connection_prompt', 'reveal_path', 'get_trash_path', 'get_path_details', 'preview_trash_entry', 'trash_entry', 'get_disk_permissions', 'open_disk_privacy_settings', 'get_app_icon', 'set_window_appearance', 'search_applications', 'preview_app_uninstall', 'execute_app_uninstall', 'get_cleanup_disposition', 'set_cleanup_disposition'].includes(request.method))) {
     throw new Error('Unsupported or malformed Rust core request');
   }
@@ -255,7 +244,6 @@ function handleCoreRequest(event, request) {
   }
   const params = request.params && typeof request.params === 'object' ? request.params : {};
   if (request.method === 'get_agent_connection' || request.method === 'copy_agent_connection_prompt') {
-    checkUninstallSender(event);
     const executable = app.isPackaged
       ? path.join(process.resourcesPath, 'bin', 'cublet-cleaner')
       : corePath();
@@ -264,30 +252,26 @@ function handleCoreRequest(event, request) {
     clipboard.writeText(connection.prompt);
     return null;
   }
-  if (request.method === 'get_trash_path') { checkUninstallSender(event); return entryActions.trashPath; }
+  if (request.method === 'get_trash_path') return entryActions.trashPath;
   if (['get_path_details', 'preview_trash_entry', 'trash_entry'].includes(request.method)) {
-    checkUninstallSender(event);
     if (request.method === 'get_path_details') return entryActions.details(params.path);
     if (request.method === 'preview_trash_entry') return entryActions.preview(params.path);
     return entryActions.execute(params.planId, params.confirmed, params.action);
   }
   if (request.method === 'set_window_appearance') {
-    if (event.sender !== mainWindow?.webContents || !['system', 'light', 'dark'].includes(params.theme)) {
+    if (!['system', 'light', 'dark'].includes(params.theme)) {
       throw new Error('Invalid window appearance');
     }
     nativeTheme.themeSource = params.theme;
     return null;
   }
   if (request.method === 'preview_app_uninstall') {
-    checkUninstallSender(event);
     return appUninstaller.preview(params.paths, params.retryPlanId);
   }
   if (request.method === 'get_cleanup_disposition' || request.method === 'set_cleanup_disposition') {
-    checkUninstallSender(event);
     return invokeCore(request.method, { mode: params.mode });
   }
   if (request.method === 'search_applications') {
-    checkUninstallSender(event);
     return appUninstaller.search({ query: params.query, refresh: params.refresh === true }).then(async result => {
       const applications = (await uninstallInventory.filter(result.applications)).map(entry => {
         const measured = appMeasurements.get(entry.path);
@@ -301,7 +285,6 @@ function handleCoreRequest(event, request) {
     });
   }
   if (request.method === 'execute_app_uninstall') {
-    checkUninstallSender(event);
     if (params.confirmed !== true) throw new Error('Confirm the selected items and removal method');
     if (uninstallInFlight) throw new Error('An application uninstall is already in progress');
     uninstallInFlight = appUninstaller.execute(params.planId, params.selectedIds, params.mode).then(async (result) => {

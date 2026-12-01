@@ -24,5 +24,5 @@ serde_json = "1"
 chrono = { version = "0.4", features = ["clock", "serde"] }
 dirs = "6"
 walkdir = "2.5"
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled", "fallible_uint"] }
 libc = "0.2"
