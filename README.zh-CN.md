@@ -1,16 +1,22 @@
 # Cublet
 
-[English](README.md)
+[English](README.md) · [中文官网](https://cublet.cc/zh/) · [MCP 接入指南](https://cublet.cc/zh/mcp-disk-cleaner/) · [APFS 基准测试](https://cublet.cc/zh/benchmarks/agent-mcp-vs-shell-cleanup/) · [提 Issue / 反馈](https://github.com/Undertone0809/Cublet/issues) · [X (@zeewasd)](https://x.com/zeewasd)
 
-**看清 Mac 的空间用在哪里、什么在增长，再决定清理什么。**
+**看清 Mac 上究竟是什么在悄悄暴涨，让 Claude Code 或 Codex 通过本机 MCP 安全清理构建缓存。**
 
-Cublet 是一款开源 macOS 磁盘空间分析工具。通过可视化地图查看占用，对比历史扫描，检查应用和关联文件，也可以在你授权后，让 Agent 使用本机清理工具。
+MIT 协议开源的 macOS 13+ 磁盘空间分析工具，内置原生 **Rust 扫描内核**、本地 **SQLite 扫描对比历史**与**本机 stdio MCP 服务（`cublet-cleaner`）**。
 
-[下载 macOS 版](https://cublet.cc/zh/#download) · [MCP 接入指南](https://cublet.cc/zh/mcp-disk-cleaner/) · [APFS 基准测试](https://cublet.cc/zh/benchmarks/agent-mcp-vs-shell-cleanup/) · [APFS 空间排查](https://cublet.cc/zh/guides/mac-deleted-files-no-space/) · [工具对比](https://cublet.cc/zh/compare/daisydisk-vs-cublet/) · [安装与帮助](https://cublet.cc/help/) · [版本记录](https://cublet.cc/changelog/)
+```sh
+brew install --cask undertone0809/tap/cublet
+```
+
+*支持 Apple 芯片与 Intel · Apple 签名公证 · [直接下载 DMG](https://cublet.cc/zh/#download) · [APFS 空间排查](https://cublet.cc/zh/guides/mac-deleted-files-no-space/) · [工具对比](https://cublet.cc/zh/compare/daisydisk-vs-cublet/) · [安装与帮助](https://cublet.cc/help/) · [版本记录](https://cublet.cc/changelog/)*
+
+- **Growth 增量对比**：对比同一范围的两次已保存扫描，直接定位近期暴涨的目录，而不只是看今天谁最大。
+- **安全本机 MCP 清理**：在 APFS 受控开发评测（6 组配对对比、同款 Codex 配置）中，对比 Agent 直接跑 Shell 循环，`cublet-cleaner` **空间回收用时约少 73%**、**总 token 少 58–66%**、**工作量 token 少 31–50%**；执行前需明确授权范围并保护活跃构建。
+- **100% 本地分析**：零遥测。支持应用卸载关联残留审阅，并在清理回执中明确区分已删除分配空间与实际观测到的 APFS 可用空间。
 
 ![Cublet 原生开发版窗口中的磁盘占用矩形树图，使用模拟数据](https://cublet.cc/images/cublet-launch-banner.webp)
-
-**macOS 13+ · Apple 芯片与 Intel · MIT 许可证**
 
 [功能](#功能) · [性能](#性能) · [安装](#安装) · [在 macOS 上构建](#在-macos-上构建) · [参与贡献](#参与贡献)
 
@@ -136,6 +142,8 @@ CSC_IDENTITY_AUTO_DISCOVERY=false npm run electron:package
 Rust 文档组件提供应用包中附带的标准库许可证文件。本地应用包禁用官方更新器。如需交叉构建，安装对应的 Rust target，并设置 `CUBLET_ARCH=arm64` 或 `CUBLET_ARCH=x64`。
 
 ## 参与贡献
+
+如果 Cublet 帮到了你，或希望支持更多构建缓存（如 Xcode DerivedData、`node_modules`、Docker 或 `uv`），欢迎点个 Star、[提交 Issue](https://github.com/Undertone0809/Cublet/issues/new/choose) 或在 [X (@zeewasd)](https://x.com/zeewasd) 直接交流反馈。
 
 [CONTRIBUTING.md](CONTRIBUTING.md) 说明测试与问题反馈方式。安全漏洞请按照[私密报告说明](SECURITY.md)提交。Cublet 是独立项目。
 

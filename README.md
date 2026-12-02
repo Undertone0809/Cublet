@@ -1,16 +1,22 @@
 # Cublet
 
-[简体中文](README.zh-CN.md)
+[简体中文](README.zh-CN.md) · [Website](https://cublet.cc/) · [MCP Setup](https://cublet.cc/mcp-disk-cleaner/) · [Benchmarks](https://cublet.cc/benchmarks/agent-mcp-vs-shell-cleanup/) · [Issues](https://github.com/Undertone0809/Cublet/issues) · [X (@zeewasd)](https://x.com/zeewasd)
 
-**Understand what fills your Mac, what has grown, and what you can remove.**
+**See what silently grew on your Mac — and let Claude Code or Codex clean build caches safely over local MCP.**
 
-Cublet is an open-source disk space analyzer for macOS. Explore storage visually, compare saved scans, review applications and their related files, or connect your Agent to local cleanup tools with your authorization.
+Open-source (MIT) macOS 13+ disk space analyzer powered by a native **Rust scanner**, local **SQLite scan-diff history**, and a **local stdio MCP server (`cublet-cleaner`)**.
 
-[Download for macOS](https://cublet.cc/#download) · [MCP setup](https://cublet.cc/mcp-disk-cleaner/) · [Benchmarks](https://cublet.cc/benchmarks/agent-mcp-vs-shell-cleanup/) · [APFS guide](https://cublet.cc/guides/apfs-purgeable-space/) · [Launch article](https://cublet.cc/blog/mac-disk-space/) · [Install & help](https://cublet.cc/help/) · [Release notes](https://cublet.cc/changelog/)
+```sh
+brew install --cask undertone0809/tap/cublet
+```
+
+*Apple Silicon & Intel · Signed & notarized · [Direct DMG download](https://cublet.cc/#download) · [APFS guide](https://cublet.cc/guides/apfs-purgeable-space/) · [Launch article](https://cublet.cc/blog/mac-disk-space/) · [Help](https://cublet.cc/help/) · [Release notes](https://cublet.cc/changelog/)*
+
+- **Growth diff**: Compare two saved scans of the same scope to pinpoint what actually spiked — not just what is largest today.
+- **Safe local MCP cleanup**: In 6 paired APFS development evaluations vs. shell cleanup loops (same Codex config), `cublet-cleaner` used **~73% less recovery time**, **58–66% fewer total tokens**, and **31–50% fewer workload tokens** — with explicit user authorization and active-build protection.
+- **100% local analysis**: Zero telemetry. Reviewed app uninstall + APFS-aware receipts separating deleted allocation from observed available space.
 
 ![Cublet disk usage treemap in a native development app window with synthetic data](https://cublet.cc/images/cublet-launch-banner.webp)
-
-**macOS 13+ · Apple Silicon & Intel · MIT licensed**
 
 [Features](#features) · [Performance](#performance) · [Install](#install) · [Build on macOS](#build-on-macos) · [Contribute](#contribute)
 
@@ -138,6 +144,8 @@ CSC_IDENTITY_AUTO_DISCOVERY=false npm run electron:package
 The Rust documentation component provides the standard library license files included in the bundle. Local packages have the official updater disabled. To cross-build, install the matching Rust target and set `CUBLET_ARCH=arm64` or `CUBLET_ARCH=x64`.
 
 ## Contribute
+
+Found Cublet useful or want support for another build cache (such as Xcode DerivedData, `node_modules`, Docker, or `uv`)? Star the repository, [open an issue](https://github.com/Undertone0809/Cublet/issues/new/choose), or share feedback with [@zeewasd on X](https://x.com/zeewasd).
 
 Read [CONTRIBUTING.md](CONTRIBUTING.md) for tests and issue guidelines. Report vulnerabilities using the [private reporting instructions](SECURITY.md). Cublet is an independent project.
 

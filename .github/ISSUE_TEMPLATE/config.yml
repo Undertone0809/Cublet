@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Quick feedback or chat on X (@zeewasd)
+    url: https://x.com/zeewasd
+    about: Prefer a quick conversation or casual feedback? Reach out directly on X.
+  - name: Install, permissions & MCP help
+    url: https://cublet.cc/help/
+    about: Full Disk Access setup, Homebrew/DMG installation, and troubleshooting.

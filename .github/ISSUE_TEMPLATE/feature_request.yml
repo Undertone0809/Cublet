@@ -1,0 +1,22 @@
+name: Feature request & feedback
+description: Suggest a build cache target, MCP guardrail, or workflow improvement.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Even a one-liner helps shape the next release. Leave optional fields blank if you prefer to keep it quick.
+  - type: textarea
+    id: scenario
+    attributes:
+      label: What filled your Mac disk or what workflow should Cublet improve?
+      placeholder: e.g., Xcode DerivedData, old node_modules, Docker caches, Growth diff, or Claude Code / Codex MCP setup
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: Ideal behavior or extra context (optional)
+      placeholder: Any detail on expected guardrails, UI, or CLI workflow — optional.
+    validations:
+      required: false
