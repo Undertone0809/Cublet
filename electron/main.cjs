@@ -12,11 +12,13 @@ const { connectionDetails } = require('./agent-connection.cjs');
 
 const {createEntryActions} = require('./file-actions.cjs');
 const {createDiskPermissions} = require('./permissions.cjs');
+const { createCommunityLinks } = require('./community-links.cjs');
 const {createAppIconStore} = require('./app-icons.cjs');
 const { createApplicationService } = require('./application-service.cjs');
 const { createUninstallInventory } = require('./uninstall-inventory.cjs');
 const { createRendererBoundary } = require('./renderer-boundary.cjs');
 const diskPermissions = createDiskPermissions({app, shell});
+const communityLinks = createCommunityLinks({ shell });
 const appIcons = createAppIconStore({app, nativeImage});
 const appUninstaller = createApplicationService({ app, shell, invokeNative: invokeCore });
 const uninstallInventory = createUninstallInventory(app);
@@ -236,7 +238,7 @@ ipcMain.handle('updates:command', (event, command) => {
 
 function handleCoreRequest(event, request) {
   rendererBoundary.requireSender(event, mainWindow?.webContents);
-  if (!request || typeof request.method !== 'string' || !(RPC_METHODS.has(request.method) || ['get_agent_connection', 'copy_agent_connection_prompt', 'reveal_path', 'get_trash_path', 'get_path_details', 'preview_trash_entry', 'trash_entry', 'get_disk_permissions', 'open_disk_privacy_settings', 'get_app_icon', 'set_window_appearance', 'search_applications', 'preview_app_uninstall', 'execute_app_uninstall', 'get_cleanup_disposition', 'set_cleanup_disposition'].includes(request.method))) {
+  if (!request || typeof request.method !== 'string' || !(RPC_METHODS.has(request.method) || ['get_agent_connection', 'copy_agent_connection_prompt', 'reveal_path', 'get_trash_path', 'get_path_details', 'preview_trash_entry', 'trash_entry', 'get_disk_permissions', 'open_disk_privacy_settings', 'open_community_link', 'get_app_icon', 'set_window_appearance', 'search_applications', 'preview_app_uninstall', 'execute_app_uninstall', 'get_cleanup_disposition', 'set_cleanup_disposition'].includes(request.method))) {
     throw new Error('Unsupported or malformed Rust core request');
   }
   if (updateShutdownPending && (MUTATIONS.test(request.method) || ['start_disk_scan', 'inspect_disk_directory', 'trash_entry'].includes(request.method))) {
@@ -299,6 +301,7 @@ function handleCoreRequest(event, request) {
   if (request.method === 'get_app_icon') return appIcons.getAppIcon(params);
   if (request.method === 'get_disk_permissions') return diskPermissions.getDiskPermissions(params);
   if (request.method === 'open_disk_privacy_settings') return diskPermissions.openDiskPrivacySettings();
+  if (request.method === 'open_community_link') return communityLinks.openCommunityLink(params.target);
   if (request.method === 'reveal_path') {
     if (typeof params.path !== 'string' || !path.isAbsolute(params.path)) throw new Error('Invalid path');
     shell.showItemInFolder(params.path); return null;

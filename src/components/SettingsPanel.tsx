@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { CircleCheck, RefreshCw, ShieldAlert } from "lucide-react";
+import { CircleCheck, ExternalLink, RefreshCw, ShieldAlert } from "lucide-react";
 import { Button } from "./ui/button";
 import { AnimatedSegmentedControl } from "./ui/animated-segmented-control";
 import { IconButton } from "./ui/icon-button";
@@ -7,6 +7,7 @@ import { NativeSelect } from "./ui/native-select";
 import { useI18n } from "../lib/i18n";
 import { useTheme } from "../lib/theme-context";
 import { getDiskCacheSettings, setDiskCacheLimit, getCleanupDisposition, setCleanupDisposition, type CleanupDispositionSettings, type CleanupDisposition, type DiskCacheSettings } from "../lib/disk-api";
+import { openCommunityLink, type CommunityLinkTarget } from "../lib/community-links";
 import { UpdateSettings } from "./UpdateSettings";
 import type { DiskPermissionInfo } from "../lib/permissions";
 import "../settings.css";
@@ -34,6 +35,21 @@ export function SettingsPanel({
   const [dispositionSaving, setDispositionSaving] = useState(false);
   const [dispositionError, setDispositionError] = useState<"read" | "save" | null>(null);
   const [dispositionAttempt, setDispositionAttempt] = useState(0);
+  const [openingLink, setOpeningLink] = useState<CommunityLinkTarget | null>(null);
+  const [linkError, setLinkError] = useState<CommunityLinkTarget | null>(null);
+  async function handleCommunityLink(target: CommunityLinkTarget) {
+    if (openingLink) return;
+    setOpeningLink(target);
+    setLinkError(null);
+    try {
+      const result = await openCommunityLink(target);
+      if (!result?.opened) setLinkError(target);
+    } catch {
+      setLinkError(target);
+    } finally {
+      setOpeningLink(null);
+    }
+  }
   useEffect(() => {
     let cancelled = false;
     getCleanupDisposition().then((settings) => {
@@ -213,6 +229,49 @@ export function SettingsPanel({
         </div>
       </section>
       <UpdateSettings />
+      <h2 className="settings-heading" id="community-settings">{tr("社区与反馈", "Community & Feedback")}</h2>
+      <p id="community-links-browser-hint" className="sr-only">{tr("将在系统默认浏览器中打开。", "Opens in your default browser.")}</p>
+      <section className="settings-group" aria-labelledby="community-settings">
+        <div className="setting-row">
+          <div>
+            <strong>{tr("提建议 / 报告问题", "Issues & Feature Requests")}</strong>
+            <p>{tr("在 GitHub 提交新缓存清理建议或问题反馈。", "Suggest new cache targets or report an issue on GitHub.")}</p>
+            {linkError === "issues" && <p role="alert">{tr("无法打开系统浏览器，请稍后重试。", "Couldn’t open your browser. Try again.")}</p>}
+          </div>
+          <div className="setting-value">
+            <Button variant="outline" disabled={openingLink !== null} focusableWhenDisabled aria-describedby="community-links-browser-hint" onClick={() => void handleCommunityLink("issues")}>
+              <span>{tr("前往 Issues", "Open Issues")}</span>
+              <ExternalLink size={14} aria-hidden="true" />
+            </Button>
+          </div>
+        </div>
+        <div className="setting-row">
+          <div>
+            <strong>{tr("在 X 上交流", "Discuss on X (@zeewasd)")}</strong>
+            <p>{tr("关注进展、分享使用体验或直接互动。", "Share feedback or follow release updates on X.")}</p>
+            {linkError === "x" && <p role="alert">{tr("无法打开系统浏览器，请稍后重试。", "Couldn’t open your browser. Try again.")}</p>}
+          </div>
+          <div className="setting-value">
+            <Button variant="outline" disabled={openingLink !== null} focusableWhenDisabled aria-describedby="community-links-browser-hint" onClick={() => void handleCommunityLink("x")}>
+              <span>{tr("打开 X", "Open X")}</span>
+              <ExternalLink size={14} aria-hidden="true" />
+            </Button>
+          </div>
+        </div>
+        <div className="setting-row">
+          <div>
+            <strong>{tr("GitHub 开源仓库", "Star on GitHub")}</strong>
+            <p>{tr("MIT 协议开源，欢迎查看源码或点个 Star。", "MIT open source — inspect the code or star the repository.")}</p>
+            {linkError === "github" && <p role="alert">{tr("无法打开系统浏览器，请稍后重试。", "Couldn’t open your browser. Try again.")}</p>}
+          </div>
+          <div className="setting-value">
+            <Button variant="outline" disabled={openingLink !== null} focusableWhenDisabled aria-describedby="community-links-browser-hint" onClick={() => void handleCommunityLink("github")}>
+              <span>{tr("访问 GitHub", "Star on GitHub")}</span>
+              <ExternalLink size={14} aria-hidden="true" />
+            </Button>
+          </div>
+        </div>
+      </section>
       <details className="settings-notes">
         <summary>{tr("扫描与数据说明", "Scanning and data")}</summary>
         <p>
