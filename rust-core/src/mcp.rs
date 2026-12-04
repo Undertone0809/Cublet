@@ -41,11 +41,11 @@ fn tool(
     description: &str,
     properties: Value,
     required: &[&str],
-    destructive: bool,
+    annotations: Value,
 ) -> Value {
     json!({"name":name,"description":description,
         "inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false},
-        "annotations":{"readOnlyHint":!destructive,"destructiveHint":destructive,"openWorldHint":false}})
+        "annotations":annotations})
 }
 fn tools(cleanup: bool) -> Vec<Value> {
     let job = json!({"type":"string","minLength":1,"maxLength":4096});
@@ -54,26 +54,26 @@ fn tools(cleanup: bool) -> Vec<Value> {
     let limit = json!({"type":"integer","minimum":1,"maximum":200,"default":50});
     let source = json!({"type":"string","enum":["baseline","current"]});
     let mut result = vec![
-        tool("storage_status", "Read filesystem free space and session capacity. Directory allocation is an estimate, not reclaimable physical bytes.", json!({}), &[], false),
-        tool("scan", "Return a job immediately. Restore retained same-policy baseline in background, then audit the requested scope. Repeated calls reuse an active job. Start with the smallest useful scope; refresh=false also reuses a completed job. Fresh audits still walk all scoped metadata. Poll every 0.5–2 seconds, then back off.", json!({"path":path,"allowProtected":{"type":"boolean","default":false},"refresh":{"type":"boolean","default":true},"mode":{"type":"string","enum":["auto","full"],"default":"auto"}}), &[], false),
-        tool("scan_poll", "Read bounded job progress and largest measured rows without waiting for the scan. The baseline is historical; current partial rows are observations. Never infer absence from incomplete coverage.", json!({"jobId":job,"offset":offset,"limit":limit}), &["jobId"], false),
-        tool("scan_view", "Browse a measured directory from this job's baseline or current generation. Does not initiate a recursive scan. Cached layer restoration may read its compact index.", json!({"jobId":job,"path":path,"source":source,"offset":offset,"limit":limit}), &["jobId","path"], false),
-        tool("scan_list", "Page live immediate children for candidate discovery without a recursive walk. File allocation can be hard-linked. Directory summaries carry source freshness. Names and sizes never authorize cleanup.", json!({"jobId":job,"path":path,"source":source,"afterPath":path,"limit":limit}), &["jobId","path"], false),
-        tool("scan_growth", "Compare retained complete same-policy measurements. Growth is endpoint allocation, not disk free-space recovery. Historical queries do not start live scans.", json!({"jobId":job,"path":path,"baselineId":job,"offset":offset,"limit":limit}), &["jobId"], false),
-        tool("scan_history", "List this scope's retained complete measurement identities and real times. Partial scans never become completed history.", json!({"jobId":job,"offset":offset,"limit":limit}), &["jobId"], false),
-        tool("scan_cancel", "Request cancellation of this session's audit while preserving its usable historical baseline.", json!({"jobId":job}), &["jobId"], false),
-        tool("cleanup_preview", "Plan explicit rebuildable Rust target or Go build-cache contents asynchronously. This is a metadata-only preview. Explain rebuilding cost and obtain user authorization for the exact scope before execute. Poll cleanup_status. Huge/inaccessible/in-use trees return a specific limitation. Sources, module downloads and application data are outside these providers.", json!({"kind":{"type":"string","enum":["rust_target","go_build_cache"]},"path":path}), &["kind","path"], false),
-        tool("cleanup_status", "Read cleanup preview or durable execution receipt. Reports allocated estimates separately from signed observed volume delta. Concurrent writes can outweigh deletion. Successful/partial execution schedules a fresh scoped scan while retaining history.", json!({"jobId":job}), &["jobId"], false),
-        tool("cleanup_cancel", "Request cooperative cancellation and preserve any partial execution receipt. Read cleanup_status for the final result.", json!({"jobId":job}), &["jobId"], false),
+        tool("storage_status", "Read filesystem free space and session capacity. Directory allocation is an estimate, not reclaimable physical bytes.", json!({}), &[], json!({"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false})),
+        tool("scan", "Return a job immediately. Restore retained same-policy baseline in background, then audit the requested scope. Repeated calls reuse an active job. Start with the smallest useful scope; refresh=false also reuses a completed job. Fresh audits still walk all scoped metadata. Poll every 0.5–2 seconds, then back off.", json!({"path":path,"allowProtected":{"type":"boolean","default":false},"refresh":{"type":"boolean","default":true},"mode":{"type":"string","enum":["auto","full"],"default":"auto"}}), &[], json!({"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false})),
+        tool("scan_poll", "Read bounded job progress and largest measured rows without waiting for the scan. The baseline is historical; current partial rows are observations. Never infer absence from incomplete coverage.", json!({"jobId":job,"offset":offset,"limit":limit}), &["jobId"], json!({"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false})),
+        tool("scan_view", "Browse a measured directory from this job's baseline or current generation. Does not initiate a recursive scan. Cached layer restoration may read its compact index.", json!({"jobId":job,"path":path,"source":source,"offset":offset,"limit":limit}), &["jobId","path"], json!({"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false})),
+        tool("scan_list", "Page live immediate children for candidate discovery without a recursive walk. File allocation can be hard-linked. Directory summaries carry source freshness. Names and sizes never authorize cleanup.", json!({"jobId":job,"path":path,"source":source,"afterPath":path,"limit":limit}), &["jobId","path"], json!({"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false})),
+        tool("scan_growth", "Compare retained complete same-policy measurements. Growth is endpoint allocation, not disk free-space recovery. Historical queries do not start live scans.", json!({"jobId":job,"path":path,"baselineId":job,"offset":offset,"limit":limit}), &["jobId"], json!({"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false})),
+        tool("scan_history", "List this scope's retained complete measurement identities and real times. Partial scans never become completed history.", json!({"jobId":job,"offset":offset,"limit":limit}), &["jobId"], json!({"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false})),
+        tool("scan_cancel", "Request cancellation of this session's audit while preserving its usable historical baseline.", json!({"jobId":job}), &["jobId"], json!({"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false})),
+        tool("cleanup_preview", "Plan explicit rebuildable Rust target or Go build-cache contents asynchronously. This is a metadata-only preview. Explain rebuilding cost and obtain user authorization for the exact scope before execute. Poll cleanup_status. Huge/inaccessible/in-use trees return a specific limitation. Sources, module downloads and application data are outside these providers.", json!({"kind":{"type":"string","enum":["rust_target","go_build_cache"]},"path":path}), &["kind","path"], json!({"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false})),
+        tool("cleanup_status", "Read cleanup preview or durable execution receipt. Reports allocated estimates separately from signed observed volume delta. Concurrent writes can outweigh deletion. Successful/partial execution schedules a fresh scoped scan while retaining history.", json!({"jobId":job}), &["jobId"], json!({"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false})),
+        tool("cleanup_cancel", "Request cooperative cancellation and preserve any partial execution receipt. Read cleanup_status for the final result.", json!({"jobId":job}), &["jobId"], json!({"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false})),
     ];
     if cleanup {
-        result.push(tool("cleanup_execute", "Permanently delete only the server-held short-lived plan after user authorization for that cache scope. --allow-cleanup enables this capability; it does not supply user intent. Returns immediately, then poll cleanup_status. Retrying the same plan returns its existing operation instead of deleting again. Cancellation/deadline can leave a partial receipt.", json!({"planId":job}), &["planId"], true));
+        result.push(tool("cleanup_execute", "Permanently delete only the server-held short-lived plan after user authorization for that cache scope. --allow-cleanup enables this capability; it does not supply user intent. Returns immediately, then poll cleanup_status. Retrying the same plan returns its existing operation instead of deleting again. Cancellation/deadline can leave a partial receipt.", json!({"planId":job}), &["planId"], json!({"readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false})));
     }
     if cfg!(target_os = "macos") {
         result.extend([
-            tool("search_applications", "Find independently installed application bundles and their copies. This is read-only. Use exact paths to tell copies apart.", json!({"query":{"type":"string","maxLength":256},"refresh":{"type":"boolean"},"offset": offset,"limit":limit}), &[], false),
-            tool("get_cleanup_disposition", "Read the effective Cublet cleanup mode shared with desktop Settings.", json!({}), &[], false),
-            tool("preview_app_uninstall", "Review these exact standalone bundles and related files. Read-only. After a partial operation, pass its retryPlanId to review previously selected failed items again.", json!({"paths":{"type":"array","minItems":1,"maxItems":20,"items":{"type":"string","maxLength":4096}},"retryPlanId":{"type":"string","minLength":1,"maxLength":64}}), &["paths"], false),
+            tool("search_applications", "Find independently installed application bundles and their copies. This is read-only. Use exact paths to tell copies apart.", json!({"query":{"type":"string","maxLength":256},"refresh":{"type":"boolean"},"offset": offset,"limit":limit}), &[], json!({"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false})),
+            tool("get_cleanup_disposition", "Read the effective Cublet cleanup mode shared with desktop Settings.", json!({}), &[], json!({"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false})),
+            tool("preview_app_uninstall", "Review these exact standalone bundles and related files. Read-only. After a partial operation, pass its retryPlanId to review previously selected failed items again.", json!({"paths":{"type":"array","minItems":1,"maxItems":20,"items":{"type":"string","maxLength":4096}},"retryPlanId":{"type":"string","minLength":1,"maxLength":64}}), &["paths"], json!({"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false})),
         ]);
         if cleanup {
             result.push(tool("execute_app_uninstall", "Apply the selected item IDs from a current preview only after user authorization for those bundles and any selected related data. Confirm the action mode from that plan. Cublet keeps shared or blocked items. Report per-item failures and actual effects.", json!({
@@ -81,7 +81,7 @@ fn tools(cleanup: bool) -> Vec<Value> {
                 "selectedIds":{"type":"array","minItems":1,"maxItems":2048,"items":{"type":"string","maxLength":64}},
                 "mode":{"type":"string","enum":["permanent","trash"]},
                 "confirmed":{"type":"boolean"}
-            }), &["planId","selectedIds","mode","confirmed"], true));
+            }), &["planId","selectedIds","mode","confirmed"], json!({"readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false})));
         }
     }
     result
@@ -92,9 +92,9 @@ const CLEANUP_CLIENT_FLOW: &str = "For an authorized space task, scope may conta
 fn cleanup_tools(enabled: bool) -> Vec<Value> {
     let operation = json!({"type":"string","minLength":1,"maxLength":128});
     let wait = json!({"type":"integer","minimum":0,"maximum":2000,"default":2000});
-    let mut result=vec![tool("cleanup_status","Poll native work; at report_result relay actual space/effects/retentions. Native verification covers its deletion footprint. Broader independent audit is valid when explicitly requested by the user or critical review requires it. cancel retains partial effects/recovery; optional history is separate.",json!({"operationId":operation,"waitMs":wait,"cancel":{"type":"boolean","default":false}}),&["operationId"],false)];
+    let mut result=vec![tool("cleanup_status","Poll native work; at report_result relay actual space/effects/retentions. Native verification covers its deletion footprint. Broader independent audit is valid when explicitly requested by the user or critical review requires it. cancel retains partial effects/recovery; optional history is separate.",json!({"operationId":operation,"waitMs":wait,"cancel":{"type":"boolean","default":false}}),&["operationId"], json!({"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false}))];
     if enabled {
-        result.insert(0,tool("reclaim_space","Run native guarded space recovery directly in the authorized scope. Native code discovers providers, checks/executes exact artifacts and verifies actual space; active/unknown inputs are retained. Rebuilds regenerate outputs. Poll for poll_cleanup_status; relay report_result with effects/retentions. Broader independent audit is valid when explicitly requested by the user or critical review requires it.",json!({"scope":{"type":"string","minLength":1,"maxLength":4096,"description":"Authorized directory, possibly a container of multiple/nested repositories; it need not be Git/Cargo. Native discovery needs no parent-Git preflight."},"targetAvailableBytes":{"type":"integer","minimum":1,"description":"Desired total available bytes on the scope volume, including requested working margin for known ongoing writes. Stops at the observed target; this point-in-time readback does not guarantee future headroom."},"providers":{"type":"array","items":{"type":"string","enum":["rust_target","go_build_cache"]},"minItems":1,"maxItems":2,"default":["rust_target"]},"waitMs":wait}),&["scope","targetAvailableBytes"],true));
+        result.insert(0,tool("reclaim_space","Run native guarded space recovery directly in the authorized scope. Native code discovers providers, checks/executes exact artifacts and verifies actual space; active/unknown inputs are retained. Rebuilds regenerate outputs. Poll for poll_cleanup_status; relay report_result with effects/retentions. Broader independent audit is valid when explicitly requested by the user or critical review requires it.",json!({"scope":{"type":"string","minLength":1,"maxLength":4096,"description":"Authorized directory, possibly a container of multiple/nested repositories; it need not be Git/Cargo. Native discovery needs no parent-Git preflight."},"targetAvailableBytes":{"type":"integer","minimum":1,"description":"Desired total available bytes on the scope volume, including requested working margin for known ongoing writes. Stops at the observed target; this point-in-time readback does not guarantee future headroom."},"providers":{"type":"array","items":{"type":"string","enum":["rust_target","go_build_cache"]},"minItems":1,"maxItems":2,"default":["rust_target"]},"waitMs":wait}),&["scope","targetAvailableBytes"], json!({"readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": false})));
     }
     result
 }
@@ -788,6 +788,369 @@ fn send_response(output: &mut impl Write, response: &Value) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::process::{Command, Stdio};
+    use std::thread::{self, JoinHandle};
+
+    #[test]
+    fn annotations_match_each_profile_and_capability() {
+        let standard = [
+            ("storage_status", [true, false, true, false]),
+            ("scan", [false, false, false, false]),
+            ("scan_poll", [true, false, true, false]),
+            ("scan_view", [true, false, true, false]),
+            ("scan_list", [true, false, true, false]),
+            ("scan_growth", [true, false, true, false]),
+            ("scan_history", [true, false, true, false]),
+            ("scan_cancel", [false, false, true, false]),
+            ("cleanup_preview", [false, false, false, false]),
+            ("cleanup_status", [false, false, false, false]),
+            ("cleanup_cancel", [false, false, true, false]),
+        ];
+        let applications = [
+            ("search_applications", [true, false, true, false]),
+            ("get_cleanup_disposition", [true, false, true, false]),
+            ("preview_app_uninstall", [false, false, false, false]),
+        ];
+        let compact_status = ("cleanup_status", [false, false, false, false]);
+        let mut distinct = std::collections::HashSet::new();
+        for enabled in [false, true] {
+            let mut expected = Vec::from(standard);
+            if enabled {
+                expected.push(("cleanup_execute", [false, true, true, false]));
+            }
+            if cfg!(target_os = "macos") {
+                expected.extend(applications);
+                if enabled {
+                    expected.push(("execute_app_uninstall", [false, true, true, false]));
+                }
+            }
+            let mut compact = vec![compact_status];
+            if enabled {
+                compact.push(("reclaim_space", [false, true, false, false]));
+            }
+            for (definitions, expected) in [
+                (tools(enabled), expected),
+                (cleanup_tools(enabled), compact),
+            ] {
+                let mut expected: HashMap<_, _> = expected.into_iter().collect();
+                for tool in definitions {
+                    let name = tool["name"].as_str().unwrap();
+                    distinct.insert(name.to_owned());
+                    let hints = expected
+                        .remove(name)
+                        .unwrap_or_else(|| panic!("unexpected or duplicate tool {name}"));
+                    let annotations = tool["annotations"].as_object().unwrap();
+                    assert_eq!(annotations.len(), 4, "{name}: {annotations:?}");
+                    for (key, hint) in [
+                        "readOnlyHint",
+                        "destructiveHint",
+                        "idempotentHint",
+                        "openWorldHint",
+                    ]
+                    .into_iter()
+                    .zip(hints)
+                    {
+                        assert!(annotations[key].is_boolean(), "{name}.{key}");
+                        assert_eq!(annotations[key], hint, "{name}.{key}");
+                    }
+                }
+                assert!(
+                    expected.is_empty(),
+                    "missing tool definitions: {expected:?}"
+                );
+            }
+        }
+        assert_eq!(
+            distinct.len(),
+            if cfg!(target_os = "macos") { 17 } else { 13 }
+        );
+    }
+
+    #[test]
+    fn execution_and_application_schemas_validate_without_running_actions() {
+        let standard = tools(true);
+        let compact = cleanup_tools(true);
+        let mut cases = vec![
+            (
+                &standard,
+                "cleanup_execute",
+                json!({"planId":"fixture"}),
+                json!({"planId":""}),
+                "planId",
+            ),
+            (
+                &compact,
+                "reclaim_space",
+                json!({"scope":"/fixture","targetAvailableBytes":1}),
+                json!({"scope":"/fixture","targetAvailableBytes":0}),
+                "targetAvailableBytes",
+            ),
+            (
+                &compact,
+                "cleanup_status",
+                json!({"operationId":"fixture","waitMs":0,"cancel":true}),
+                json!({"operationId":"fixture","cancel":1}),
+                "cancel",
+            ),
+        ];
+        if cfg!(target_os = "macos") {
+            cases.extend([
+                (&standard, "search_applications", json!({"query":"fixture","refresh":true,"limit":1}), json!({"refresh":"true"}), "refresh"),
+                (&standard, "preview_app_uninstall", json!({"paths":["/fixture/Test.app"]}), json!({"paths":[]}), "paths"),
+                (&standard, "execute_app_uninstall", json!({"planId":"fixture","selectedIds":["app"],"mode":"trash","confirmed":true}), json!({"planId":"fixture","selectedIds":["app"],"mode":"archive","confirmed":true}), "mode"),
+            ]);
+        }
+        for (definitions, name, valid, invalid, key) in cases {
+            let definition = definitions
+                .iter()
+                .find(|tool| tool["name"] == name)
+                .unwrap();
+            assert_eq!(validate_arguments(definition, &valid), Ok(()), "{name}");
+            assert_eq!(
+                validate_arguments(definition, &invalid),
+                Err(format!("Invalid argument {key}")),
+                "{name}"
+            );
+        }
+    }
+
+    struct ToolFixture(PathBuf);
+
+    impl ToolFixture {
+        fn new() -> Self {
+            let unique = crate::cleanup_disposition::nonce().unwrap();
+            let root = fs::canonicalize(std::env::temp_dir())
+                .unwrap()
+                .join(format!("cublet-mcp-unit-{unique}"));
+            fs::create_dir(&root).unwrap();
+            Self(root)
+        }
+    }
+
+    impl Drop for ToolFixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn read_child_pipe(mut pipe: impl Read + Send + 'static) -> JoinHandle<io::Result<Vec<u8>>> {
+        thread::spawn(move || {
+            let mut output = Vec::new();
+            pipe.read_to_end(&mut output)?;
+            Ok(output)
+        })
+    }
+
+    fn wait_for_tool(mut read: impl FnMut() -> Value, state_key: &str, active: &[&str]) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let value = read();
+            if !active.contains(&value[state_key].as_str().unwrap()) {
+                return value;
+            }
+            assert!(Instant::now() < deadline, "tool still active: {value}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn scoped_tool_handlers_use_only_fixture_data() {
+        const FIXTURE: &str = "CUBLET_MCP_UNIT_FIXTURE";
+        const FIXTURE_NONCE: &str = "CUBLET_MCP_UNIT_FIXTURE_NONCE";
+        const MARKER: &str = ".cublet-mcp-unit-fixture";
+        let child_root = std::env::var_os(FIXTURE)
+            .map(PathBuf::from)
+            .zip(std::env::var(FIXTURE_NONCE).ok())
+            .and_then(|(root, nonce)| {
+                let marker = root.join(MARKER);
+                let matches = !nonce.is_empty()
+                    && fs::symlink_metadata(&marker)
+                        .is_ok_and(|meta| meta.is_file() && meta.len() == nonce.len() as u64)
+                    && fs::read_to_string(marker).is_ok_and(|contents| contents == nonce);
+                matches.then_some(root)
+            });
+        let Some(root) = child_root else {
+            // The native scanner and settings resolve home/cache through process-wide
+            // state. Isolate that state even when the test harness runs in parallel.
+            let fixture = ToolFixture::new();
+            let nonce = crate::cleanup_disposition::nonce().unwrap();
+            fs::write(fixture.0.join(MARKER), &nonce).unwrap();
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "mcp::tests::scoped_tool_handlers_use_only_fixture_data",
+                    "--test-threads=1",
+                ])
+                .env(FIXTURE, &fixture.0)
+                .env(FIXTURE_NONCE, &nonce)
+                .env("HOME", &fixture.0)
+                .env("TMPDIR", &fixture.0)
+                .env("MSM_DISK_CACHE_ROOT", fixture.0.join("cache"))
+                .env("XDG_DATA_HOME", fixture.0.join("data"))
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let stdout = read_child_pipe(child.stdout.take().unwrap());
+            let stderr = read_child_pipe(child.stderr.take().unwrap());
+            let status = loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => break status,
+                    Ok(None) if Instant::now() < deadline => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    result => {
+                        let _ = child.kill();
+                        child.wait().unwrap();
+                        if let Err(error) = result {
+                            panic!("could not wait for MCP fixture child: {error}");
+                        }
+                        panic!("MCP fixture child timed out after 20 seconds");
+                    }
+                }
+            };
+            let stdout = stdout.join().unwrap().unwrap();
+            let stderr = stderr.join().unwrap().unwrap();
+            assert!(
+                status.success() && String::from_utf8_lossy(&stdout).contains("1 passed"),
+                "{}\n{}",
+                String::from_utf8_lossy(&stdout),
+                String::from_utf8_lossy(&stderr)
+            );
+            return;
+        };
+        let project = root.join("project");
+        let target = project.join("target");
+        let artifact = target.join("debug/deps/fixture.rlib");
+        fs::create_dir_all(artifact.parent().unwrap()).unwrap();
+        fs::write(
+            project.join("Cargo.toml"),
+            "[package]\nname='fixture'\nversion='0.0.0'\n",
+        )
+        .unwrap();
+        fs::write(&artifact, b"fixture").unwrap();
+        let mut server = Server {
+            cleanup_profile: false,
+            initialized: false,
+            ready: false,
+            shared_cache: false,
+            cleanup_enabled: false,
+            scans: Arc::new(AgentScanSession::new()),
+            cleanup: AgentCleanup::new(root.join("journal"), false).unwrap(),
+            refreshed: HashMap::new(),
+            executing: Vec::new(),
+            goal_verifications: HashMap::new(),
+            applications: None,
+            cleanup_executions: HashMap::new(),
+            cleanup_goals: HashMap::new(),
+        };
+        let status = server.call("storage_status", json!({})).unwrap();
+        assert_eq!(status["overview"]["capacity"]["path"], json!(root));
+        assert_eq!(status["retainedJobs"], 0);
+        assert_eq!(status["cleanupEnabled"], false);
+        let scan_args = json!({"path":target,"allowProtected":true});
+        let scan = server.call("scan", scan_args.clone()).unwrap();
+        let job_args = json!({"jobId":scan["jobId"],"limit":1});
+        let complete = wait_for_tool(
+            || server.call("scan_poll", job_args.clone()).unwrap(),
+            "status",
+            &["loadingCache", "starting", "running", "cancelling"],
+        );
+        assert_eq!(complete["status"], "complete", "{complete}");
+        assert_eq!(complete["current"]["roots"], json!([target]));
+        assert_eq!(complete["current"]["entries"].as_array().unwrap().len(), 1);
+        let view_args = json!({"jobId":scan["jobId"],"path":target,"source":"current","limit":1});
+        let view = server.call("scan_view", view_args.clone()).unwrap();
+        assert_eq!(view["scanId"], complete["current"]["scanId"]);
+        assert_eq!(view["viewPath"], json!(target));
+        let list = server.call("scan_list", view_args).unwrap();
+        assert_eq!(list["entries"][0]["name"], "debug");
+        let history = server.call("scan_history", job_args.clone()).unwrap();
+        assert!(history["current"]["id"].is_string(), "{history}");
+        let growth = server.call("scan_growth", job_args).unwrap();
+        assert_eq!(growth["status"], "no-baseline", "{growth}");
+        assert_eq!(growth["currentId"], history["current"]["id"]);
+        let mut reuse_args = scan_args;
+        reuse_args["refresh"] = json!(false);
+        let same = server.call("scan", reuse_args).unwrap();
+        assert_eq!(same["jobId"], scan["jobId"]);
+        let cancel_args = json!({"jobId":scan["jobId"]});
+        for _ in 0..2 {
+            let cancel = server.call("scan_cancel", cancel_args.clone()).unwrap();
+            assert_eq!(cancel["status"], "complete");
+            assert_eq!(cancel["cancelRequested"], false);
+        }
+        let preview_args = json!({"kind":"rust_target","path":target});
+        let preview = server
+            .call("cleanup_preview", preview_args.clone())
+            .unwrap();
+        assert_eq!(preview["state"], "planning");
+        let cleanup_args = json!({"jobId":preview["jobId"]});
+        let ready = wait_for_tool(
+            || server.call("cleanup_status", cleanup_args.clone()).unwrap(),
+            "state",
+            &["planning"],
+        );
+        assert_eq!(ready["state"], "ready", "{ready}");
+        assert_eq!(ready["planId"], preview["jobId"]);
+        assert_eq!(ready["plannedFiles"], 1);
+        let second = server.call("cleanup_preview", preview_args).unwrap();
+        assert_ne!(second["jobId"], preview["jobId"]);
+        let second_args = json!({"jobId":second["jobId"]});
+        let cancel = server.call("cleanup_cancel", second_args.clone()).unwrap();
+        if cancel["state"] == "planning" {
+            assert_eq!(cancel["cancellationRequested"], true);
+        }
+        let finished = wait_for_tool(
+            || server.call("cleanup_status", second_args.clone()).unwrap(),
+            "state",
+            &["planning"],
+        );
+        assert!(
+            matches!(finished["state"].as_str(), Some("ready" | "cancelled")),
+            "{finished}"
+        );
+        assert_eq!(
+            server.call("cleanup_cancel", second_args).unwrap(),
+            finished
+        );
+        assert_eq!(fs::read(artifact).unwrap(), b"fixture");
+
+        assert_eq!(
+            server
+                .call("cleanup_execute", json!({"planId":ready["planId"]}))
+                .unwrap_err(),
+            "Unknown or disabled tool"
+        );
+        if cfg!(target_os = "macos") {
+            assert_eq!(
+                server.call("get_cleanup_disposition", json!({})).unwrap(),
+                json!({"mode":"permanent","revision":"default"})
+            );
+            let saved =
+                crate::cleanup_disposition::set(crate::cleanup_disposition::Mode::Trash).unwrap();
+            assert_eq!(
+                server.call("get_cleanup_disposition", json!({})).unwrap(),
+                json!({"mode":"trash","revision":saved.revision})
+            );
+            server.cleanup_enabled = true;
+            assert_eq!(server.call("execute_app_uninstall", json!({"planId":"unused","selectedIds":["app"],"mode":"trash","confirmed":false})).unwrap_err(), "Confirm the exact items and cleanup disposition");
+        }
+        server.cleanup_profile = true;
+        assert_eq!(
+            server
+                .call(
+                    "cleanup_status",
+                    json!({"operationId":ready["planId"],"waitMs":0})
+                )
+                .unwrap_err(),
+            "operationId does not identify a goal operation"
+        );
+    }
+
     #[test]
     fn goal_replay_identity_ignores_poll_wait_but_preserves_scope_target_and_providers() {
         let first = json!({"scope":"/fixture","targetAvailableBytes":1,"waitMs":0});
