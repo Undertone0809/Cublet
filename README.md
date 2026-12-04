@@ -50,6 +50,8 @@ Connecting does not authorize deletion. Authorize the task and exact scope befor
 
 Scans and their history stay on your Mac. MCP runs locally, but paths, metadata and receipts returned to your Agent may be processed by its chosen AI provider. See the [MCP setup guide & stdio JSON config](https://cublet.cc/mcp-disk-cleaner/) and [privacy information](https://cublet.cc/privacy/).
 
+[![M8ven Score](https://m8ven.ai/badge/mcp/undertone0809-cublet-thj2eg?v=f8d6cc01889227aa1d05b8a7e9ded196)](https://m8ven.ai/mcp/undertone0809-cublet-thj2eg?s=readme)
+
 ### Review applications and related files
 
 Search Applications by name or path. Full paths distinguish installed copies, renamed backups and discovered builds, so you can review the exact copy you intend to remove. Inspect the app bundle and optional related caches, preferences and app data before confirming the selected items.
