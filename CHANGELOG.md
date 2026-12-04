@@ -1,5 +1,15 @@
 # Cublet changelog
 
+## 0.6.3 · 2026-12-04
+
+- Declare explicit boolean values for all four standard MCP tool annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) across all 17 Cublet Cleaner tools, backed by unit and stdio integration test coverage.
+- Add zero-telemetry Community & Feedback links in Settings for GitHub Issues, X, and the public repository.
+- Show retained Cublet Cleaner (MCP) scans in Growth with measured added, removed, and net allocation.
+- Allow explicitly selecting app-name Application Support folders in uninstall previews, and remove cache usage attribution from Applications.
+- Harden desktop request handling and update runtime dependencies.
+
+Available for Apple Silicon and Intel Macs running macOS 13 or later.
+
 ## 0.6.2 · 2026-11-22
 
 - Retry transient macOS directory read interruptions so a brief interruption does not prevent a scan from being saved.

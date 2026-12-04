@@ -9,7 +9,7 @@ body:
     id: environment
     attributes:
       label: Cublet version, macOS version and Mac architecture
-      placeholder: Cublet 0.6.2, macOS 15, Apple Silicon
+      placeholder: Cublet 0.6.3, macOS 15, Apple Silicon
     validations:
       required: true
   - type: textarea
