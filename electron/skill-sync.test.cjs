@@ -57,7 +57,6 @@ test('publishes the exact tree, a single stable pointer, and links for detected 
   assert.equal(status.publishedVersion, '1.0.0');
   assert.equal(status.publishedDigest, status.bundleDigest);
   assert.equal(status.stableLinkPath, f.stable);
-  assert.equal(status.canReveal, true);
   assert.match(status.bundleDigest, /^[a-f0-9]{16}$/);
   assert.equal(fs.readlinkSync(f.stable), `../releases/${status.bundleDigest}`);
   assert.deepEqual(status.targets.map(target => target.id), ['agents', 'claude', 'codex', 'antigravity', 'windsurf']);
@@ -82,7 +81,7 @@ test('publishes the exact tree, a single stable pointer, and links for detected 
       id: identity(fs.lstatSync(path.join(f.releases, status.bundleDigest), { bigint: true })),
     }],
   });
-  assert.equal(sync.resolveRevealPath(), path.join(f.releases, status.bundleDigest, 'SKILL.md'));
+  assert.equal(contents(path.join(f.releases, status.bundleDigest, 'SKILL.md')), 'Cublet v1\n');
 });
 
 test('upgrade and rollback switch one pointer, retain only the previous release, and survive app removal', async t => {
@@ -113,8 +112,8 @@ test('upgrade and rollback switch one pointer, retain only the previous release,
   fs.rmSync(path.join(f.root, 'Moved.app'), { recursive: true });
   const before = snapshot(f.root);
   assert.equal((await sync.sync()).bundledAvailable, false);
-  assert.equal(sync.getStatus().canReveal, true);
-  assert.equal(contents(sync.resolveRevealPath()), 'Cublet v3\n');
+  assert.equal(sync.getStatus().publishedDigest, v3.publishedDigest);
+  assert.equal(contents(path.join(f.stable, 'SKILL.md')), 'Cublet v3\n');
   for (const target of v3.targets) assert.equal(contents(path.join(target.linkPath, 'SKILL.md')), 'Cublet v3\n');
   assert.deepEqual(snapshot(f.root), before);
 });
@@ -317,7 +316,8 @@ test('reuses a complete snapshot after a concurrent ENOTEMPTY and never publishe
   const before = snapshot(f.root);
   const status = await sync.sync();
   assert.equal(status.bundledAvailable, false);
-  assert.equal(status.canReveal, true);
+  assert.equal(status.publishedDigest, sync.getStatus().publishedDigest);
+  assert.ok(status.publishedDigest);
   assert.deepEqual(snapshot(f.root), before);
 });
 
@@ -326,19 +326,18 @@ test('getStatus is read-only on a fresh, published, and tampered installation', 
   const sync = f.create();
   const before = snapshot(f.root);
   assert.equal(sync.getStatus().targets[0].status, 'missing');
-  assert.throws(() => sync.resolveRevealPath(), /unavailable/);
+  assert.equal(sync.getStatus().publishedDigest, null);
   assert.deepEqual(snapshot(f.root), before);
   const published = await sync.sync();
   const healthy = snapshot(f.root);
   assert.deepEqual(sync.getStatus(), published);
   assert.deepEqual(snapshot(f.root), healthy);
-  fs.writeFileSync(sync.resolveRevealPath(), 'changed bytes');
+  const publishedGuide = path.join(f.releases, published.publishedDigest, 'SKILL.md');
+  fs.writeFileSync(publishedGuide, 'changed bytes');
   const damaged = snapshot(f.root);
   const status = sync.getStatus();
-  assert.equal(status.canReveal, false);
   assert.equal(status.publishedDigest, null);
   assert.equal(status.targets[0].status, 'outdated');
-  assert.throws(() => sync.resolveRevealPath(), /unavailable/);
   assert.deepEqual(snapshot(f.root), damaged);
 });
 
@@ -419,7 +418,7 @@ test('a damaged active snapshot is quarantined intact and republished without ch
   const f = fixture(t);
   const sync = f.create();
   const original = await sync.sync();
-  const file = sync.resolveRevealPath();
+  const file = path.join(f.releases, original.publishedDigest, 'SKILL.md');
   const client = original.targets[0].linkPath;
   const clientId = identity(fs.lstatSync(client, { bigint: true }));
   fs.writeFileSync(file, 'user-edited text');
@@ -440,12 +439,13 @@ test('oversized damaged guide files do not prevent repair', async t => {
   const f = fixture(t);
   const sync = f.create();
   const initial = await sync.sync();
-  fs.truncateSync(sync.resolveRevealPath(), 2 * 1024 * 1024);
+  const publishedGuide = path.join(f.releases, initial.publishedDigest, 'SKILL.md');
+  fs.truncateSync(publishedGuide, 2 * 1024 * 1024);
   assert.equal(sync.getStatus().state, 'needs_sync');
   assert.equal((await sync.sync()).state, 'synced');
   const quarantined = fs.readdirSync(f.releases).find(name => name.startsWith(`${initial.publishedDigest}.damaged-`));
   assert.equal(fs.statSync(path.join(f.releases, quarantined, 'SKILL.md')).size, 2 * 1024 * 1024);
-  assert.equal(contents(sync.resolveRevealPath()), 'Cublet v1\n');
+  assert.equal(contents(publishedGuide), 'Cublet v1\n');
 });
 
 test('startup sync retries once a live publisher releases its lock', async t => {
@@ -564,4 +564,49 @@ test('preserves unrecognized skill-sync.json receipts without overwriting them',
   assert.equal(status.state, 'unavailable');
   assert.match(status.storeError, /skill-sync\.json/);
   assert.equal(contents(receiptFile), foreign);
+});
+
+test('older approved copy reports superseded without overwriting the newer installed release', async t => {
+  const f = fixture(t, __dirname);
+  const systemApps = path.join(f.root, 'SystemApps');
+  const userApps = path.join(f.home, 'Applications');
+  const newerBundle = path.join(systemApps, 'Cublet.app');
+  const olderBundle = path.join(userApps, 'Cublet.app');
+  mkdir(systemApps);
+  mkdir(userApps);
+  fs.cpSync(f.bundle, newerBundle, { recursive: true });
+  fs.cpSync(f.bundle, olderBundle, { recursive: true });
+  const plist = version => `<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict><key>CFBundleShortVersionString</key><string>${version}</string></dict></plist>\n`;
+  fs.writeFileSync(path.join(newerBundle, 'Contents/Info.plist'), plist('2.0.0'));
+  fs.writeFileSync(path.join(newerBundle, 'Contents/Resources/skills/cublet/SKILL.md'), 'Cublet v2\n');
+  fs.writeFileSync(path.join(olderBundle, 'Contents/Info.plist'), plist('1.0.0'));
+  fs.writeFileSync(path.join(olderBundle, 'Contents/Resources/skills/cublet/SKILL.md'), 'Cublet v1\n');
+
+  const newerSync = f.create({
+    app: { ...f.app, getVersion: () => '2.0.0' },
+    env: { CUBLET_SKILL_DISCOVERY_HOME: f.home },
+    platform: 'darwin',
+    allowCustomBundlePath: false,
+    systemAppsDir: systemApps,
+    resourcesPath: path.join(newerBundle, 'Contents/Resources'),
+  });
+  const v2 = await newerSync.sync();
+  assert.equal(v2.state, 'synced');
+  assert.equal(v2.publishedVersion, '2.0.0');
+
+  const olderSync = f.create({
+    app: { ...f.app, getVersion: () => '1.0.0' },
+    env: { CUBLET_SKILL_DISCOVERY_HOME: f.home },
+    platform: 'darwin',
+    allowCustomBundlePath: false,
+    systemAppsDir: systemApps,
+    resourcesPath: path.join(olderBundle, 'Contents/Resources'),
+  });
+  const before = snapshot(f.root);
+  const olderStatus = await olderSync.sync();
+  assert.equal(olderStatus.eligibility, 'superseded');
+  assert.equal(olderStatus.state, 'unavailable');
+  assert.equal(olderStatus.publishedVersion, '2.0.0');
+  assert.equal(contents(path.join(f.home, '.agents/skills/cublet/SKILL.md')), 'Cublet v2\n');
+  assert.deepEqual(snapshot(f.root), before);
 });

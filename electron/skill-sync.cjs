@@ -140,7 +140,7 @@ function inspectTarget(file, linkPath, { home, stableLinkPath, releases, receipt
       || destination === path.join(home, 'Applications/Cublet.app/Contents/Resources/skills/cublet')) {
     return {
       status: 'outdated',
-      detail: 'Existing link preserved. Remove it and sync again to use the current Skill.',
+      detail: 'Existing link preserved. Remove it and reopen Cublet to use the current Skill.',
       ...(recorded && { managedTarget: original.target }),
       ...(isRelease && { pinnedRelease: releaseCandidate }),
     };
@@ -338,6 +338,7 @@ function newerInstallation(apps, current, version, receipt, published) {
 function createAgentSkillSync({
   app, env = process.env, homeDir = os.homedir(), resourcesPath = process.resourcesPath,
   allowUnpackaged = false, allowCustomBundlePath = false, platform = process.platform,
+  systemAppsDir = '/Applications',
   lockRetryDelayMs = 200, lockRetryAttempts = 10,
 }) {
   function inspect() {
@@ -390,9 +391,12 @@ function createAgentSkillSync({
         if (isEphemeral(resources)) eligibility = 'needs_install';
         if (platform === 'darwin' && app.isPackaged) {
           const bundle = path.dirname(path.dirname(resources));
-          const apps = ['/Applications/Cublet.app', path.join(home, 'Applications/Cublet.app')];
-          if (resources !== path.join(bundle, 'Contents/Resources') || !apps.includes(bundle)
-              || newerInstallation(apps, bundle, appVersion, receipt, published)) eligibility = 'needs_install';
+          const apps = [path.join(systemAppsDir, 'Cublet.app'), path.join(home, 'Applications/Cublet.app')];
+          if (resources !== path.join(bundle, 'Contents/Resources') || !apps.includes(bundle)) {
+            eligibility = 'needs_install';
+          } else if (newerInstallation(apps, bundle, appVersion, receipt, published)) {
+            eligibility = 'superseded';
+          }
         }
       }
       tree = readResourceSkillTree(resources);
@@ -415,7 +419,7 @@ function createAgentSkillSync({
     return {
       skillName: 'cublet', appVersion, bundledAvailable: Boolean(tree), eligibility, state,
       ...(eligibility === 'store_error' && { storeError }),
-      publishedVersion, publishedDigest, bundleDigest, stableLinkPath, canReveal: Boolean(published),
+      publishedVersion, publishedDigest, bundleDigest, stableLinkPath,
       syncedAtMs: currentReceipt && Number.isFinite(receipt.syncedAtMs) ? receipt.syncedAtMs : null,
       targets,
     };
@@ -471,13 +475,7 @@ function createAgentSkillSync({
     return getStatus();
   }
 
-  function resolveRevealPath() {
-    const { published } = inspect();
-    if (!published) throw new Error('Published Cublet Skill is unavailable');
-    return path.join(published.path, 'SKILL.md');
-  }
-
-  return { getStatus, sync, resolveRevealPath };
+  return { getStatus, sync };
 }
 
 module.exports = { createAgentSkillSync };
