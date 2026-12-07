@@ -1,5 +1,14 @@
 # Cublet changelog
 
+## 0.6.4 · 2026-12-07
+
+- Bundle the official `cublet` Agent Skill (`skills/cublet/`) covering everyday macOS disk triage, APFS reclamation verification, and safe Cublet Cleaner MCP workflows.
+- Automatically publish version-matched Skill snapshots under `~/.local/share/cublet/` and keep `~/.agents/skills/cublet` plus detected local agent client directories in sync on launch and upgrade, without overwriting existing custom Skill folders or requiring manual maintenance.
+- Add `cublet-cleaner --skill` and `--skill-path` CLI commands to inspect the bundled Skill guide directly from the installed binary.
+- Simplify the AI Connections view to stay quiet during normal operation and surface a single inline notice only when app install location, local directory permissions, or preserved custom/older Skill links need attention.
+
+Available for Apple Silicon and Intel Macs running macOS 13 or later.
+
 ## 0.6.3 · 2026-12-04
 
 - Declare explicit boolean values for all four standard MCP tool annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) across all 17 Cublet Cleaner tools, backed by unit and stdio integration test coverage.
