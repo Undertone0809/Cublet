@@ -18,18 +18,8 @@ const RETRY_INTERVAL: Duration = Duration::from_secs(10);
 pub(super) fn bundled_executable() -> Option<PathBuf> {
     APP_VERSION?;
     let executable = std::env::current_exe().ok()?.canonicalize().ok()?;
-    let resources = executable.parent()?.parent()?;
-    if resources.ends_with("Contents/Resources")
-        && executable.parent()?.ends_with("bin")
-        && matches!(
-            executable.file_name()?.to_str()?,
-            "cublet-cleaner" | "codex-core"
-        )
-    {
-        Some(executable)
-    } else {
-        None
-    }
+    crate::skill::bundled_resources(&executable)?;
+    Some(executable)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

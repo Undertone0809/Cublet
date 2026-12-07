@@ -9,6 +9,7 @@ require('./app-identity.cjs').configureAppIdentity(app);
 const { createUpdateController, updateFeed } = require('./updates.cjs');
 const { checkpointScans, prepareUpdateShutdown, createMutationTracker } = require('./update-shutdown.cjs');
 const { connectionDetails } = require('./agent-connection.cjs');
+const { createAgentSkillSync } = require('./skill-sync.cjs');
 
 const {createEntryActions} = require('./file-actions.cjs');
 const {createDiskPermissions} = require('./permissions.cjs');
@@ -23,6 +24,7 @@ const appIcons = createAppIconStore({app, nativeImage});
 const appUninstaller = createApplicationService({ app, shell, invokeNative: invokeCore });
 const uninstallInventory = createUninstallInventory(app);
 const entryActions = createEntryActions({ shell });
+const agentSkillSync = createAgentSkillSync({ app });
 const appMeasurements = new Map();
 const appIndex = path.join(__dirname, '..', 'dist', 'index.html');
 const developmentUrl = app.isPackaged ? undefined : process.env.ELECTRON_START_URL;
@@ -65,7 +67,7 @@ let updateController;
 const mutationTracker = createMutationTracker();
 const pending = new Map();
 // Mutations must resolve from the backend: a UI timeout must never imply they stopped.
-const MUTATIONS = /^(execute_|dispose_|remove_|restore_|purge_|quit_|set_disk_cache_limit$|set_cleanup_disposition$)/;
+const MUTATIONS = /^(execute_|dispose_|remove_|restore_|purge_|quit_|set_disk_cache_limit$|set_cleanup_disposition$|sync_agent_skill$)/;
 const PRIVATE_APPLICATION_RPC = new Set(['get_cleanup_disposition', 'set_cleanup_disposition', 'seal_application_item', 'dispose_application_item']);
 
 if (process.env.ELECTRON_REMOTE_DEBUGGING_PORT) {
@@ -238,13 +240,19 @@ ipcMain.handle('updates:command', (event, command) => {
 
 function handleCoreRequest(event, request) {
   rendererBoundary.requireSender(event, mainWindow?.webContents);
-  if (!request || typeof request.method !== 'string' || !(RPC_METHODS.has(request.method) || ['get_agent_connection', 'copy_agent_connection_prompt', 'reveal_path', 'get_trash_path', 'get_path_details', 'preview_trash_entry', 'trash_entry', 'get_disk_permissions', 'open_disk_privacy_settings', 'open_community_link', 'get_app_icon', 'set_window_appearance', 'search_applications', 'preview_app_uninstall', 'execute_app_uninstall', 'get_cleanup_disposition', 'set_cleanup_disposition'].includes(request.method))) {
+  if (!request || typeof request.method !== 'string' || !(RPC_METHODS.has(request.method) || ['get_agent_connection', 'copy_agent_connection_prompt', 'get_agent_skill_status', 'sync_agent_skill', 'reveal_agent_skill', 'reveal_path', 'get_trash_path', 'get_path_details', 'preview_trash_entry', 'trash_entry', 'get_disk_permissions', 'open_disk_privacy_settings', 'open_community_link', 'get_app_icon', 'set_window_appearance', 'search_applications', 'preview_app_uninstall', 'execute_app_uninstall', 'get_cleanup_disposition', 'set_cleanup_disposition'].includes(request.method))) {
     throw new Error('Unsupported or malformed Rust core request');
   }
   if (updateShutdownPending && (MUTATIONS.test(request.method) || ['start_disk_scan', 'inspect_disk_directory', 'trash_entry'].includes(request.method))) {
     throw new Error('Cublet is preparing to install an update');
   }
   const params = request.params && typeof request.params === 'object' ? request.params : {};
+  if (request.method === 'get_agent_skill_status') return agentSkillSync.getStatus();
+  if (request.method === 'sync_agent_skill') return Promise.resolve().then(() => agentSkillSync.sync());
+  if (request.method === 'reveal_agent_skill') {
+    shell.showItemInFolder(agentSkillSync.resolveRevealPath());
+    return null;
+  }
   if (request.method === 'get_agent_connection' || request.method === 'copy_agent_connection_prompt') {
     const executable = app.isPackaged
       ? path.join(process.resourcesPath, 'bin', 'cublet-cleaner')
@@ -337,6 +345,7 @@ app.whenReady().then(() => {
   });
   startCore();
   createWindow();
+  mutationTracker.track(Promise.resolve().then(() => agentSkillSync.sync()).catch(err => console.error('[skill-sync]', err)));
   // One delayed check per process launch; never download or install automatically.
   if (enabled) { const timer = setTimeout(() => void updateController.check(), 10_000); timer.unref(); }
   app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });

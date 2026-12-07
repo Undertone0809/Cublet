@@ -10,10 +10,17 @@ fn main() {
             println!("{}", codex_storage_core::mcp::server_version());
             Ok(())
         }
+        Some("--skill") if args.len() == 1 => {
+            println!("{}", codex_storage_core::skill::guide_with_version());
+            Ok(())
+        }
+        Some("--skill-path") if args.len() == 1 => {
+            codex_storage_core::skill::installed_skill_path().map(|path| println!("{}", path.display()))
+        }
         Some("--mcp") => codex_storage_core::mcp::run(&args[1..]),
         Some("--mcp-worker") => codex_storage_core::mcp::run_worker(&args[1..]),
         None => codex_storage_core::rpc::run(),
-        _ => Err("Usage: codex-core [--mcp [--allow-cleanup] [--shared-cache]]".into()),
+        _ => Err("Usage: codex-core [--mcp [--allow-cleanup] [--shared-cache] | --mcp-version | --skill | --skill-path]".into()),
     };
     if let Err(error) = result {
         eprintln!("codex-core: {error}");

@@ -44,6 +44,8 @@ Cublet Cleaner 通过 **Model Context Protocol（MCP，模型上下文协议）*
 
 连接时，在桌面应用中打开 **AI 连接 → 连接说明**，将设置提示词复制给 Agent。使用当前安装版本提供的可执行文件与参数，由客户端通过 stdio 启动本机进程。应用中也可以查看清理历史。
 
+Cublet 同时内置官方 `cublet` Agent Skill（`skills/cublet/`）。当应用安装在 `/Applications/Cublet.app` 或 `~/Applications/Cublet.app` 时，启动和升级后会自动在 `~/.local/share/cublet/` 发布与当前版本匹配的 Skill 快照，并同步更新 `~/.agents/skills/cublet` 及已检测到的本机客户端 Skill 链接，不会覆盖用户自定义目录。也可以直接运行 `cublet-cleaner --skill` 查看当前安装版本内嵌的指南。
+
 建立连接不等于授权删除。执行前需要授权具体任务与准确范围。构建缓存回收会永久删除符合条件的产物，后续构建需要重新生成。如果设置选择了废纸篓，这些工具会报告清理模式冲突。应用卸载支持所选的永久删除或废纸篓模式，并要求明确授权具体项目。
 
 扫描与历史保存在 Mac 本机。MCP 在本机运行，但返回给 Agent 的路径、元数据和回执可能由其所选 AI 服务商处理。详见 [MCP 接入指南与 stdio 配置](https://cublet.cc/zh/mcp-disk-cleaner/)与[隐私说明](https://cublet.cc/privacy/)。

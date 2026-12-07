@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from "react";
-import { Check, Copy, Link2, LoaderCircle, RefreshCw } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { AlertTriangle, Check, CircleCheck, CircleDashed, Copy, FolderOpen, Link2, LoaderCircle, RefreshCw } from "lucide-react";
 import { Button } from "./ui/button";
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "./ui/dialog";
+import { parseAgentSkillStatus, type AgentSkillStatus, type SkillTargetStatus } from "../lib/agent-skill";
 import "../ai-connection.css";
 
 type ConnectionSetup = {
@@ -43,6 +44,11 @@ export function AIConnection({ locale }: { locale: "zh" | "en" }) {
   const [promptState, setPromptState] = useState<"loading" | "ready" | "error">("loading");
   const [promptAttempt, setPromptAttempt] = useState(0);
   const [copyState, setCopyState] = useState<"idle" | "copying" | "copied" | "error">("idle");
+  const [skillStatus, setSkillStatus] = useState<AgentSkillStatus | null>(null);
+  const [skillLoading, setSkillLoading] = useState(false);
+  const [skillSyncing, setSkillSyncing] = useState(false);
+  const [skillError, setSkillError] = useState<"read" | "sync" | "reveal" | null>(null);
+  const [skillAttempt, setSkillAttempt] = useState(0);
   const [entries, setEntries] = useState<ActivityEntry[]>([]);
   const [skippedRecords, setSkippedRecords] = useState(0);
   const [activityTruncated, setActivityTruncated] = useState(false);
@@ -52,6 +58,7 @@ export function AIConnection({ locale }: { locale: "zh" | "en" }) {
   const [activityAttempt, setActivityAttempt] = useState(0);
   const mounted = useRef(true);
   const copyRequest = useRef(0);
+  const skillReadPending = useRef(false);
 
   useEffect(() => {
     mounted.current = true;
@@ -75,6 +82,38 @@ export function AIConnection({ locale }: { locale: "zh" | "en" }) {
     }).catch(() => { if (!cancelled) setPromptState("error"); });
     return () => { cancelled = true; };
   }, [native, setupOpen, promptAttempt, locale]);
+
+  const readSkillStatus = useCallback(async () => {
+    if (!native || skillReadPending.current) return;
+    skillReadPending.current = true;
+    setSkillLoading(true);
+    setSkillError((prev) => prev === "read" ? null : prev);
+    try {
+      const result = await window.electronAPI!.invoke<unknown>("get_agent_skill_status");
+      if (!mounted.current) return;
+      setSkillStatus(parseAgentSkillStatus(result));
+      setSkillError(null);
+    } catch {
+      if (mounted.current) setSkillError("read");
+    } finally {
+      skillReadPending.current = false;
+      if (mounted.current) setSkillLoading(false);
+    }
+  }, [native]);
+
+  useEffect(() => {
+    if (!native) return;
+    const refreshForeground = () => {
+      if (document.visibilityState === "visible" && document.hasFocus()) void readSkillStatus();
+    };
+    void readSkillStatus();
+    window.addEventListener("focus", refreshForeground);
+    document.addEventListener("visibilitychange", refreshForeground);
+    return () => {
+      window.removeEventListener("focus", refreshForeground);
+      document.removeEventListener("visibilitychange", refreshForeground);
+    };
+  }, [native, skillAttempt, readSkillStatus]);
 
   useEffect(() => {
     if (!native) return;
@@ -129,6 +168,118 @@ export function AIConnection({ locale }: { locale: "zh" | "en" }) {
     }
   }
 
+  async function syncSkillNow() {
+    if (!native || skillSyncing) return;
+    setSkillSyncing(true);
+    setSkillError(null);
+    try {
+      const result = await window.electronAPI!.invoke<unknown>("sync_agent_skill");
+      if (!mounted.current) return;
+      setSkillStatus(parseAgentSkillStatus(result));
+    } catch {
+      if (mounted.current) setSkillError("sync");
+    } finally {
+      if (mounted.current) setSkillSyncing(false);
+    }
+  }
+
+  async function revealSkill() {
+    if (!native || !skillStatus?.canReveal) return;
+    setSkillError(null);
+    try {
+      await window.electronAPI!.invoke("reveal_agent_skill");
+    } catch {
+      if (mounted.current) setSkillError("reveal");
+    }
+  }
+
+  function skillSummaryBadge(status: AgentSkillStatus | null) {
+    if (!status) {
+      return skillError === "read"
+        ? { tone: "warn", label: tr("读取失败", "Unavailable") }
+        : { tone: "muted", label: tr("检查中…", "Checking…") };
+    }
+    if (status.eligibility === "needs_install") {
+      return { tone: "warn", label: tr("需移至应用程序", "Move to Applications") };
+    }
+    if (status.eligibility === "store_error") {
+      return { tone: "warn", label: tr("存储路径异常", "Store unavailable") };
+    }
+    if (status.eligibility === "dev_inactive") {
+      return { tone: "muted", label: tr("开发模式", "Dev mode") };
+    }
+    if (status.eligibility === "disabled") {
+      return { tone: "muted", label: tr("已关闭自动同步", "Auto-sync disabled") };
+    }
+    if (!status.bundledAvailable) {
+      return { tone: "warn", label: tr("缺少内置 Skill", "Skill unavailable") };
+    }
+    if (status.state === "synced") {
+      const version = status.publishedVersion ?? status.appVersion;
+      return { tone: "ready", label: tr(`已同步 · v${version}`, `Synced · v${version}`) };
+    }
+    if (status.state === "partial") {
+      const hasConflictEntry = status.targets.some((target) => target.status === "conflict");
+      return {
+        tone: "warn",
+        label: hasConflictEntry ? tr("部分目录已保留", "Partially synced") : tr("部分待同步", "Partially synced"),
+      };
+    }
+    return { tone: "muted", label: tr("待同步", "Needs sync") };
+  }
+
+  function skillDescription(status: AgentSkillStatus | null) {
+    if (!status) {
+      return tr("随 Cublet 更新自动同步到本地，无需手动维护。", "Stays in sync locally whenever Cublet updates.");
+    }
+    if (status.eligibility === "needs_install") {
+      return tr(
+        "将 Cublet.app 移至「应用程序」后，启动与升级时会自动同步 Skill。",
+        "Move Cublet.app to Applications to enable automatic Skill updates on launch and upgrade.",
+      );
+    }
+    if (status.eligibility === "store_error") {
+      return status.storeError
+        ? tr(
+            `无法使用本地 Skill 存储目录（${status.storeError}）。请检查该路径权限或软链接后重试。`,
+            `Couldn’t use the local Skill store (${status.storeError}). Check its permissions or symlinks, then recheck.`,
+          )
+        : tr(
+            "无法使用本地 Skill 存储目录，请检查该路径权限或软链接后重试。",
+            "Couldn’t use the local Skill store directory. Check its permissions or symlinks, then recheck.",
+          );
+    }
+    if (status.eligibility === "dev_inactive") {
+      return tr(
+        "开发构建不会改写本机已同步的 Skill，以下仅展示只读状态。",
+        "Development builds leave local Skill links unchanged. Showing read-only status below.",
+      );
+    }
+    if (status.eligibility === "disabled") {
+      return tr(
+        "当前环境已通过 CUBLET_DISABLE_SKILL_SYNC 关闭自动同步。",
+        "Automatic Skill sync is disabled via CUBLET_DISABLE_SKILL_SYNC.",
+      );
+    }
+    return tr(
+      "随 Cublet 更新自动同步到本地，无需手动维护。",
+      "Stays in sync locally whenever Cublet updates.",
+    );
+  }
+
+  function targetStatusLabel(status: SkillTargetStatus) {
+    switch (status) {
+      case "synced": return tr("已同步", "Synced");
+      case "conflict": return tr("已保留自定义", "Custom preserved");
+      case "outdated": return tr("待更新", "Outdated");
+      case "missing": return tr("待链接", "Not linked");
+      case "error": return tr("失败", "Error");
+    }
+  }
+
+  const badge = skillSummaryBadge(skillStatus);
+  const canSyncSkill = Boolean(skillStatus?.eligibility === "eligible" && skillStatus.bundledAvailable);
+  const hasConflict = Boolean(skillStatus?.targets.some((target) => target.status === "conflict"));
   const dateFormat = new Intl.DateTimeFormat(locale === "zh" ? "zh-CN" : "en-US", {
     year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit",
   });
@@ -152,6 +303,107 @@ export function AIConnection({ locale }: { locale: "zh" | "en" }) {
                 <Link2 size={14} aria-hidden="true" />{tr("连接说明", "Connection instructions")}
               </Button>
             </div>
+          </section>
+          <section className="ai-connection-panel" aria-labelledby="ai-skill-title" data-ai-panel="skill" data-ai-skill-state={skillStatus?.state ?? "loading"}>
+            <div className="ai-connection-panel-heading ai-skill-heading">
+              <div className="ai-skill-summary">
+                <div className="ai-skill-title-row">
+                  <h2 id="ai-skill-title">{tr("Agent Skill（cublet）", "Agent Skill (cublet)")}</h2>
+                  <span className={`ai-skill-badge is-${badge.tone}`} role="status" data-ai-skill-badge>
+                    {badge.tone === "ready" ? <CircleCheck size={12} aria-hidden="true" /> : badge.tone === "warn" ? <AlertTriangle size={12} aria-hidden="true" /> : null}
+                    {badge.label}
+                  </span>
+                </div>
+                <p>{skillDescription(skillStatus)}</p>
+              </div>
+              <div className="ai-skill-actions">
+                {skillStatus?.canReveal && (
+                  <Button variant="ghost" size="sm" onClick={() => void revealSkill()} data-ai-skill-reveal>
+                    <FolderOpen size={13} aria-hidden="true" />{tr("在访达中显示", "Reveal")}
+                  </Button>
+                )}
+                {canSyncSkill ? (
+                  <Button variant="outline" size="sm" disabled={skillSyncing || skillLoading} onClick={() => void syncSkillNow()} data-ai-skill-sync>
+                    <RefreshCw size={13} className={skillSyncing ? "spin" : ""} aria-hidden="true" />
+                    {skillSyncing ? tr("同步中…", "Syncing…") : tr("立即同步", "Sync now")}
+                  </Button>
+                ) : (
+                  <Button variant="ghost" size="sm" disabled={skillLoading} onClick={() => setSkillAttempt((value) => value + 1)} data-ai-skill-recheck>
+                    <RefreshCw size={13} className={skillLoading ? "spin" : ""} aria-hidden="true" />
+                    {tr("重新检查", "Recheck")}
+                  </Button>
+                )}
+              </div>
+            </div>
+            {skillError && (
+              <div className="ai-connection-inline-error" data-ai-state="skill-error">
+                <span role="alert">
+                  {skillError === "sync"
+                    ? tr("同步本地 Skill 失败，请重试。", "Couldn’t sync the local Skill. Try again.")
+                    : skillError === "reveal"
+                      ? tr("无法在访达中打开 Skill 目录。", "Couldn’t reveal the Skill folder in Finder.")
+                      : tr("暂时无法读取本地 Skill 状态。", "Couldn’t read the local Skill status.")}
+                </span>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => (
+                    skillError === "sync" && canSyncSkill
+                      ? void syncSkillNow()
+                      : skillError === "reveal" && skillStatus?.canReveal
+                        ? void revealSkill()
+                        : setSkillAttempt((value) => value + 1)
+                  )}
+                >
+                  {tr("重试", "Retry")}
+                </Button>
+              </div>
+            )}
+            {skillStatus && skillStatus.targets.length > 0 && (
+              <div className="ai-skill-targets" data-ai-skill-targets>
+                <div className="ai-skill-targets-header">
+                  <span>{tr("本地 Skill 目录（仅反映本地链接状态）", "Local Skill directories (local registration only)")}</span>
+                  {skillStatus.publishedVersion && skillStatus.eligibility !== "eligible" && (
+                    <span className="ai-skill-version-meta">
+                      {tr(`已发布 v${skillStatus.publishedVersion}`, `Published v${skillStatus.publishedVersion}`)}
+                    </span>
+                  )}
+                </div>
+                <ul className="ai-skill-target-list">
+                  {skillStatus.targets.map((target) => (
+                    <li
+                      key={target.id}
+                      className={`ai-skill-target is-${target.status}`}
+                      title={target.detail ? `${target.linkPath} — ${target.detail}` : target.linkPath}
+                      data-ai-skill-target={target.id}
+                      data-ai-skill-target-status={target.status}
+                    >
+                      {target.status === "synced" ? (
+                        <CircleCheck size={12} aria-hidden="true" />
+                      ) : target.status === "conflict" || target.status === "error" ? (
+                        <AlertTriangle size={12} aria-hidden="true" />
+                      ) : (
+                        <CircleDashed size={12} aria-hidden="true" />
+                      )}
+                      <span className="ai-skill-target-label">{target.label}</span>
+                      {target.status === "synced" ? (
+                        <span className="sr-only">{targetStatusLabel(target.status)}</span>
+                      ) : (
+                        <span className="ai-skill-target-note">{targetStatusLabel(target.status)}</span>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+                {hasConflict && (
+                  <p className="ai-skill-conflict-note" role="status" data-ai-skill-conflict>
+                    {tr(
+                      "标为「已保留自定义」的目录存在非 Cublet 管理的内容，自动同步已跳过以免覆盖。",
+                      "Entries marked Custom preserved hold non-Cublet files and were left untouched.",
+                    )}
+                  </p>
+                )}
+              </div>
+            )}
           </section>
           <section className="ai-connection-panel" aria-labelledby="ai-activity-title" data-ai-panel="activity">
             <div className="ai-connection-panel-heading">

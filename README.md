@@ -46,6 +46,8 @@ Cublet Cleaner exposes local tools through **Model Context Protocol (MCP)**. A c
 
 To connect, open **AI connections → Connection instructions** in the desktop app, then copy its setup prompt to your Agent. Use the executable and arguments supplied by your installed version; the client starts the local process over stdio. The app also shows cleanup history.
 
+Cublet bundles an official `cublet` Agent Skill (`skills/cublet/`). When installed in `/Applications/Cublet.app` or `~/Applications/Cublet.app`, Cublet automatically publishes a version-matched Skill snapshot under `~/.local/share/cublet/` and keeps `~/.agents/skills/cublet` plus detected local client skill links in sync on launch and upgrade, without overwriting custom user directories. You can also print the installed binary's embedded guide with `cublet-cleaner --skill`.
+
 Connecting does not authorize deletion. Authorize the task and exact scope before execution. Build-cache recovery permanently removes eligible outputs, which future builds must regenerate. If Settings selects Trash, these tools report a cleanup-mode conflict. Application uninstall supports the selected permanent or Trash mode and requires explicitly authorized items.
 
 Scans and their history stay on your Mac. MCP runs locally, but paths, metadata and receipts returned to your Agent may be processed by its chosen AI provider. See the [MCP setup guide & stdio JSON config](https://cublet.cc/mcp-disk-cleaner/) and [privacy information](https://cublet.cc/privacy/).

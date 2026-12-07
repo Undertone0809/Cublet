@@ -9,4 +9,5 @@ pub mod mcp;
 pub mod processes;
 pub mod rpc;
 pub mod scanner;
+pub mod skill;
 pub mod worktrees;

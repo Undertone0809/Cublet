@@ -80,6 +80,10 @@
       {
         "from": ".build/${arch}/licenses",
         "to": "licenses"
+      },
+      {
+        "from": "skills/cublet",
+        "to": "skills/cublet"
       }
     ],
     "directories": {

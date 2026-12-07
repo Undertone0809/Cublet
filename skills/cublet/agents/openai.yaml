@@ -1,0 +1,5 @@
+interface:
+  display_name: "Cublet"
+  short_description: "Analyze macOS disk growth and clean build caches safely via local MCP"
+  brand_color: "#2563EB"
+  default_prompt: "Use $cublet to diagnose macOS disk usage or safely reclaim disk space."
