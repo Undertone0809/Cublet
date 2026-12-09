@@ -1,4 +1,6 @@
 import {
+  memo,
+  useCallback,
   useEffect,
   useId,
   useLayoutEffect,
@@ -8,6 +10,7 @@ import {
   type CSSProperties,
   type FocusEvent,
   type KeyboardEvent,
+  type MutableRefObject,
   type PointerEvent,
 } from "react";
 import {
@@ -77,6 +80,222 @@ function clampTooltipAxis(anchor: number, size: number, limit: number) {
   return Math.max(tooltipInset, Math.min(anchor + tooltipGap, limit - size - tooltipInset));
 }
 
+function positionTooltipElement(
+  chart: HTMLDivElement | null,
+  tooltip: HTMLDivElement | null,
+  hit: HTMLButtonElement | undefined,
+  pointer?: { x: number; y: number },
+) {
+  if (!chart || !tooltip || !hit) return;
+  const chartBox = chart.getBoundingClientRect();
+  const hitBox = hit.getBoundingClientRect();
+  const originX = chartBox.left + chart.clientLeft;
+  const originY = chartBox.top + chart.clientTop;
+  const x = (pointer?.x ?? hitBox.left + hitBox.width / 2) - originX;
+  const y = (pointer?.y ?? hitBox.top + hitBox.height / 2) - originY;
+  const { offsetWidth: cardWidth, offsetHeight: cardHeight } = tooltip;
+  const { clientWidth, clientHeight } = chart;
+
+  let left = fitTooltipAxis(hitBox.left - originX, hitBox.right - originX, cardWidth, clientWidth);
+  let top = fitTooltipAxis(hitBox.top - originY, hitBox.bottom - originY, cardHeight, clientHeight);
+
+  // On large tiles, fall back to keeping the pointer clear if the whole tile cannot be avoided.
+  if (left === undefined && top === undefined) {
+    left = fitTooltipAxis(x, x, cardWidth, clientWidth);
+    top = fitTooltipAxis(y, y, cardHeight, clientHeight);
+  }
+  if (left === undefined && top === undefined) {
+    tooltip.style.opacity = "0";
+    return;
+  }
+  left ??= clampTooltipAxis(x, cardWidth, clientWidth);
+  top ??= clampTooltipAxis(y, cardHeight, clientHeight);
+  tooltip.style.translate = `${left}px ${top}px`;
+  tooltip.style.opacity = "1";
+}
+
+type TreemapTileGridProps = {
+  tiles: TreemapTile[];
+  chosenPath?: string;
+  tabPath?: string;
+  normalizedQuery: string;
+  locale: "zh" | "en";
+  metric: "allocation" | "growth" | "reduction";
+  metricLabel: string;
+  isChange: boolean;
+  showCoverage: boolean;
+  mappedBytes: number;
+  buttonsRef: MutableRefObject<Map<string, HTMLButtonElement>>;
+  entrySummary?: (entry: DiskEntry) => string;
+  onSelectTile: (entry: DiskEntry, tile: { x: number; width: number }) => void;
+  onActivateEntry: (entry: DiskEntry) => void;
+  onExpandNode: (node: TreemapNode) => void;
+  onTileKeyDown: (event: KeyboardEvent<HTMLButtonElement>, tile: TreemapTile) => void;
+  onTileFocus: (event: FocusEvent<HTMLButtonElement>, tile: TreemapTile) => void;
+  onTileBlur: () => void;
+  onTilePointerMove: (event: PointerEvent<HTMLButtonElement>, tile: TreemapTile) => void;
+  onTilePointerLeave: (tile: TreemapTile) => void;
+};
+
+const TreemapTileGrid = memo(function TreemapTileGrid({
+  tiles,
+  chosenPath,
+  tabPath,
+  normalizedQuery,
+  locale,
+  metric,
+  metricLabel,
+  isChange,
+  showCoverage,
+  mappedBytes,
+  buttonsRef,
+  entrySummary,
+  onSelectTile,
+  onActivateEntry,
+  onExpandNode,
+  onTileKeyDown,
+  onTileFocus,
+  onTileBlur,
+  onTilePointerMove,
+  onTilePointerLeave,
+}: TreemapTileGridProps) {
+  const tr = (zh: string, en: string) => (locale === "zh" ? zh : en);
+  const percent = (value: number) =>
+    `${(mappedBytes > 0 ? (value / mappedBytes) * 100 : 0).toLocaleString(locale === "zh" ? "zh-CN" : "en-US", { maximumFractionDigits: 1 })}%`;
+  const nodeName = (node: TreemapNode) => node.synthetic === "contents"
+    ? tr("其他内容", "Other contents")
+    : node.synthetic === "group"
+      ? tr(`${node.groupedCount} 项合并`, `${node.groupedCount} grouped items`)
+      : node.name;
+  const syntheticAction = (node: TreemapNode) => node.synthetic === "group"
+    ? tr(`展开 ${node.groupedCount} 项`, `Show ${node.groupedCount} items`)
+    : tr("打开所属文件夹", "Open containing folder");
+
+  return (
+    <>
+      {tiles.map((tile) => {
+        const { node } = tile;
+        const isSelected = node.id === chosenPath;
+        const matches =
+          !normalizedQuery ||
+          (node.entry?.path ?? node.inspectPath ?? "").toLocaleLowerCase().includes(normalizedQuery);
+        const largeLabel = tile.width >= 85 && tile.height >= 48;
+        const visibleLabel = tile.width >= 54 && tile.height >= 23;
+        const color = colors[treemapColorIndex(node.branch, colors.length)];
+        const style = {
+          left: tile.x,
+          top: tile.y,
+          width: tile.width,
+          height: tile.height,
+          "--tile-color": color,
+          "--tile-depth": tile.depth,
+        } as CSSProperties;
+        const share = `${isChange ? `${metricLabel} · ` : ""}${percent(node.value)} ${showCoverage ? tr("的图中占用", "of map") : isChange ? tr(`的本层${metricLabel}`, `of scope ${metricLabel}`) : tr("的当前范围占用", "of scope")}`;
+        const label = `${nodeName(node)}, ${metric === "growth" ? "+" : ""}${sizeLabel(node.value, locale)}, ${share}${node.synthetic ? `, ${syntheticAction(node)}` : ""}${node.provisional || (node.entry && !node.entry.complete) ? tr("，部分结果", ", partial result") : ""}`;
+        return (
+          <div
+            key={node.id}
+            data-directory-tile={node.entry && node.entry.kind !== "file" ? node.entry.path : undefined}
+            className={`treemap-tile${tile.hasChildren ? " is-parent" : ""}${!largeLabel ? " is-compact" : ""}${node.synthetic ? " is-synthetic" : ""}${isSelected ? " is-selected" : ""}${!matches ? " is-dimmed" : ""}`}
+            style={style}
+          >
+            {node.entry ? (
+              <button
+                type="button"
+                className={`treemap-hit${tile.hasChildren ? " is-header" : ""}`}
+                ref={(element) => {
+                  if (element) buttonsRef.current.set(node.id, element);
+                  else buttonsRef.current.delete(node.id);
+                }}
+                tabIndex={tabPath === node.id ? 0 : -1}
+                aria-label={label}
+                aria-description={entrySummary?.(node.entry)}
+                aria-pressed={isSelected}
+                onClick={() => onSelectTile(node.entry!, tile)}
+                onDoubleClick={() => onActivateEntry(node.entry!)}
+                onKeyDown={(event) => onTileKeyDown(event, tile)}
+                onFocus={(event) => onTileFocus(event, tile)}
+                onBlur={onTileBlur}
+                onPointerMove={(event) => onTilePointerMove(event, tile)}
+                onPointerLeave={() => onTilePointerLeave(tile)}
+              >
+                {visibleLabel && (
+                  <span className="treemap-tile-label">
+                    <span className="treemap-tile-name">
+                      {largeLabel &&
+                        !tile.hasChildren &&
+                        (node.entry.kind === "file" ? (
+                          <File size={12} />
+                        ) : (
+                          <Folder size={12} />
+                        ))}
+                      <span className="treemap-name-text">{node.name}</span>
+                    </span>
+                    {(largeLabel ||
+                      (tile.hasChildren && tile.width > 120)) && (
+                      <span className="treemap-tile-size">
+                        {metric === "growth" ? "+" : ""}{sizeLabel(node.value, locale)}
+                      </span>
+                    )}
+                  </span>
+                )}
+                {!tile.hasChildren &&
+                  tile.width > 100 &&
+                  tile.height > 85 && (
+                    <span className="treemap-tile-percent">
+                      {percent(node.value)}
+                    </span>
+                  )}
+                {!tile.hasChildren &&
+                  tile.width > 130 &&
+                  tile.height > 110 && (
+                    <ArrowUpRight
+                      className="treemap-open-mark"
+                      size={15}
+                      aria-hidden="true"
+                    />
+                  )}
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="treemap-hit treemap-synthetic-hit"
+                ref={(element) => {
+                  if (element) buttonsRef.current.set(node.id, element);
+                  else buttonsRef.current.delete(node.id);
+                }}
+                tabIndex={tabPath === node.id ? 0 : -1}
+                aria-label={label}
+                onClick={() => onExpandNode(node)}
+                onKeyDown={(event) => onTileKeyDown(event, tile)}
+                onFocus={(event) => onTileFocus(event, tile)}
+                onBlur={onTileBlur}
+                onPointerMove={(event) => onTilePointerMove(event, tile)}
+                onPointerLeave={() => onTilePointerLeave(tile)}
+              >
+                {visibleLabel && (
+                  <span className="treemap-tile-label">
+                    <span className="treemap-tile-name">
+                      {tile.width >= 100 && <Layers size={12} aria-hidden="true" />}
+                      <span className="treemap-name-text">{nodeName(node)}</span>
+                    </span>
+                    {largeLabel && (
+                      <span className="treemap-tile-size">{metric === "growth" ? "+" : ""}{sizeLabel(node.value, locale)}</span>
+                    )}
+                    {tile.width >= 145 && tile.height >= 86 && (
+                      <span className="treemap-tile-action">{syntheticAction(node)}</span>
+                    )}
+                  </span>
+                )}
+              </button>
+            )}
+          </div>
+        );
+      })}
+    </>
+  );
+});
+
 
 export function DiskTreemap({
   entries,
@@ -109,8 +328,11 @@ export function DiskTreemap({
   const [groupPage, setGroupPage] = useState(0);
   const [hover, setHover] = useState<{
     tile: TreemapTile;
-    pointer?: { x: number; y: number };
+    hasPointer: boolean;
   }>();
+  const hoverRef = useRef<{ tile: TreemapTile; hasPointer: boolean } | undefined>(undefined);
+  const pointerRef = useRef<{ x: number; y: number } | undefined>(undefined);
+  const tooltipRafRef = useRef<number | null>(null);
   const descriptionId = useId();
   const coverageId = useId();
   const { nodes: forest, mappedBytes, unmappedBytes } = useMemo(
@@ -133,13 +355,16 @@ export function DiskTreemap({
   );
   const chosenPath = onSelect ? selectedPath : localSelection;
   const normalizedQuery = query.trim().toLocaleLowerCase();
-  const realTiles = tiles.filter((tile) => tile.node.entry || tile.node.inspectPath || tile.node.groupedNodes);
+  const realTiles = useMemo(
+    () => tiles.filter((tile) => tile.node.entry || tile.node.inspectPath || tile.node.groupedNodes),
+    [tiles],
+  );
   const tabPath = realTiles.some((tile) => tile.node.id === focusedPath)
     ? focusedPath
     : realTiles.some((tile) => tile.node.id === chosenPath)
       ? chosenPath
       : realTiles[0]?.node.id;
-  const selected = entries.find((entry) => entry.path === chosenPath);
+  const selected = useMemo(() => entries.find((entry) => entry.path === chosenPath), [entries, chosenPath]);
   const legend = forest.slice(0, 6);
   const percent = (value: number) =>
     `${(mappedBytes > 0 ? (value / mappedBytes) * 100 : 0).toLocaleString(locale === "zh" ? "zh-CN" : "en-US", { maximumFractionDigits: 1 })}%`;
@@ -148,19 +373,80 @@ export function DiskTreemap({
     : node.synthetic === "group"
       ? tr(`${node.groupedCount} 项合并`, `${node.groupedCount} grouped items`)
       : node.name;
-  const syntheticAction = (node: TreemapNode) => node.synthetic === "group"
-    ? tr(`展开 ${node.groupedCount} 项`, `Show ${node.groupedCount} items`)
-    : tr("打开所属文件夹", "Open containing folder");
-  const activate = (entry: DiskEntry) =>
-    entry.kind === "file" ? onRevealFile(entry) : onOpenDirectory(entry);
-  const select = (entry: DiskEntry, tile: { x: number; width: number }) => {
-    setLocalSelection(entry.path);
-    onSelect?.(entry, tile.x + tile.width / 2 > width / 2 ? "left" : "right");
-  };
-  const expand = (node: TreemapNode) => {
-    if (node.groupedNodes) { setGroup(node.groupedNodes); setGroupPage(0); }
-    else if (node.inspectPath) onInspectDirectory(node.inspectPath);
-  };
+  const activate = useCallback(
+    (entry: DiskEntry) => (entry.kind === "file" ? onRevealFile(entry) : onOpenDirectory(entry)),
+    [onRevealFile, onOpenDirectory],
+  );
+  const select = useCallback(
+    (entry: DiskEntry, tile: { x: number; width: number }) => {
+      setLocalSelection(entry.path);
+      onSelect?.(entry, tile.x + tile.width / 2 > width / 2 ? "left" : "right");
+    },
+    [onSelect, width],
+  );
+  const expand = useCallback(
+    (node: TreemapNode) => {
+      if (node.groupedNodes) { setGroup(node.groupedNodes); setGroupPage(0); }
+      else if (node.inspectPath) onInspectDirectory(node.inspectPath);
+    },
+    [onInspectDirectory],
+  );
+  const scheduleTooltipPosition = useCallback((tile: TreemapTile, pointer?: { x: number; y: number }) => {
+    pointerRef.current = pointer;
+    if (tooltipRafRef.current !== null) return;
+    tooltipRafRef.current = requestAnimationFrame(() => {
+      tooltipRafRef.current = null;
+      const current = hoverRef.current;
+      if (!current || current.tile !== tile) return;
+      positionTooltipElement(
+        chartRef.current,
+        tooltipRef.current,
+        buttons.current.get(tile.node.id),
+        pointerRef.current,
+      );
+    });
+  }, []);
+  const clearHover = useCallback(() => {
+    hoverRef.current = undefined;
+    pointerRef.current = undefined;
+    if (tooltipRafRef.current !== null) {
+      cancelAnimationFrame(tooltipRafRef.current);
+      tooltipRafRef.current = null;
+    }
+    setHover(undefined);
+  }, []);
+  const handleTileFocus = useCallback((event: FocusEvent<HTMLButtonElement>, tile: TreemapTile) => {
+    setFocusedPath(tile.node.id);
+    if (event.currentTarget.matches(":focus-visible")) {
+      const next = { tile, hasPointer: false };
+      hoverRef.current = next;
+      pointerRef.current = undefined;
+      setHover(next);
+    }
+  }, []);
+  const handleTileBlur = useCallback(() => {
+    if (hoverRef.current && !hoverRef.current.hasPointer) {
+      clearHover();
+    }
+  }, [clearHover]);
+  const handleTilePointerMove = useCallback((event: PointerEvent<HTMLButtonElement>, tile: TreemapTile) => {
+    if (event.pointerType === "touch") return;
+    const pointer = { x: event.clientX, y: event.clientY };
+    pointerRef.current = pointer;
+    const current = hoverRef.current;
+    if (current && current.tile === tile && current.hasPointer) {
+      scheduleTooltipPosition(tile, pointer);
+      return;
+    }
+    const next = { tile, hasPointer: true };
+    hoverRef.current = next;
+    setHover(next);
+  }, [scheduleTooltipPosition]);
+  const handleTilePointerLeave = useCallback((tile: TreemapTile) => {
+    if (hoverRef.current?.hasPointer && hoverRef.current.tile === tile) {
+      clearHover();
+    }
+  }, [clearHover]);
 
   useEffect(() => {
     const chart = chartRef.current;
@@ -173,42 +459,22 @@ export function DiskTreemap({
     return () => observer.disconnect();
   }, []);
   useEffect(() => {
-    setHover(undefined);
-  }, [entries, roots, width, chartHeight]);
+    clearHover();
+  }, [entries, roots, width, chartHeight, clearHover]);
+  useEffect(() => () => {
+    if (tooltipRafRef.current !== null) cancelAnimationFrame(tooltipRafRef.current);
+  }, []);
   useLayoutEffect(() => {
-    const chart = chartRef.current;
-    const tooltip = tooltipRef.current;
-    const hit = hover && buttons.current.get(hover.tile.node.id);
-    if (!chart || !tooltip || !hit) return;
-
-    const chartBox = chart.getBoundingClientRect();
-    const hitBox = hit.getBoundingClientRect();
-    const originX = chartBox.left + chart.clientLeft;
-    const originY = chartBox.top + chart.clientTop;
-    const x = (hover.pointer?.x ?? hitBox.left + hitBox.width / 2) - originX;
-    const y = (hover.pointer?.y ?? hitBox.top + hitBox.height / 2) - originY;
-    const { offsetWidth: cardWidth, offsetHeight: cardHeight } = tooltip;
-    const { clientWidth, clientHeight } = chart;
-
-    let left = fitTooltipAxis(hitBox.left - originX, hitBox.right - originX, cardWidth, clientWidth);
-    let top = fitTooltipAxis(hitBox.top - originY, hitBox.bottom - originY, cardHeight, clientHeight);
-
-    // On large tiles, fall back to keeping the pointer clear if the whole tile cannot be avoided.
-    if (left === undefined && top === undefined) {
-      left = fitTooltipAxis(x, x, cardWidth, clientWidth);
-      top = fitTooltipAxis(y, y, cardHeight, clientHeight);
-    }
-    if (left === undefined && top === undefined) {
-      tooltip.style.opacity = "0";
-      return;
-    }
-    left ??= clampTooltipAxis(x, cardWidth, clientWidth);
-    top ??= clampTooltipAxis(y, cardHeight, clientHeight);
-    tooltip.style.translate = `${left}px ${top}px`;
-    tooltip.style.opacity = "1";
+    if (!hover) return;
+    positionTooltipElement(
+      chartRef.current,
+      tooltipRef.current,
+      buttons.current.get(hover.tile.node.id),
+      hover.hasPointer ? pointerRef.current : undefined,
+    );
   }, [hover, width, chartHeight, locale]);
 
-  const moveFocus = (
+  const moveFocus = useCallback((
     event: KeyboardEvent<HTMLButtonElement>,
     tile: TreemapTile,
   ) => {
@@ -235,7 +501,7 @@ export function DiskTreemap({
     if (event.key === "Escape") {
       onClearSelection?.();
       setLocalSelection(undefined);
-      setHover(undefined);
+      clearHover();
       return;
     }
     let target: TreemapTile | undefined;
@@ -274,7 +540,7 @@ export function DiskTreemap({
       setFocusedPath(target.node.id);
       buttons.current.get(target.node.id)?.focus();
     }
-  };
+  }, [activate, expand, onClearSelection, clearHover, realTiles]);
 
   return (
     <section
@@ -340,130 +606,28 @@ export function DiskTreemap({
             )}
           </div>
         )}
-        {tiles.map((tile) => {
-          const { node } = tile;
-          const isSelected = node.id === chosenPath;
-          const matches =
-            !normalizedQuery ||
-            (node.entry?.path ?? node.inspectPath ?? "").toLocaleLowerCase().includes(normalizedQuery);
-          const largeLabel = tile.width >= 85 && tile.height >= 48;
-          const visibleLabel = tile.width >= 54 && tile.height >= 23;
-          const color = colors[treemapColorIndex(node.branch, colors.length)];
-          const style = {
-            left: tile.x,
-            top: tile.y,
-            width: tile.width,
-            height: tile.height,
-            "--tile-color": color,
-            "--tile-depth": tile.depth,
-          } as CSSProperties;
-          const share = `${isChange ? `${metricLabel} · ` : ""}${percent(node.value)} ${showCoverage ? tr("的图中占用", "of map") : isChange ? tr(`的本层${metricLabel}`, `of scope ${metricLabel}`) : tr("的当前范围占用", "of scope")}`;
-          const label = `${nodeName(node)}, ${metric === "growth" ? "+" : ""}${sizeLabel(node.value, locale)}, ${share}${node.synthetic ? `, ${syntheticAction(node)}` : ""}${node.provisional || (node.entry && !node.entry.complete) ? tr("，部分结果", ", partial result") : ""}`;
-          const tooltipEvents = {
-            onFocus: (event: FocusEvent<HTMLButtonElement>) => {
-              setFocusedPath(node.id);
-              if (event.currentTarget.matches(":focus-visible")) setHover({ tile });
-            },
-            onBlur: () => setHover((current) => current?.pointer ? current : undefined),
-            onPointerMove: (event: PointerEvent<HTMLButtonElement>) => {
-              if (event.pointerType !== "touch") {
-                setHover({ tile, pointer: { x: event.clientX, y: event.clientY } });
-              }
-            },
-            onPointerLeave: () => setHover((current) =>
-              current?.pointer && current.tile === tile ? undefined : current),
-          };
-          return (
-            <div
-              key={node.id}
-              data-directory-tile={node.entry && node.entry.kind !== "file" ? node.entry.path : undefined}
-              className={`treemap-tile${tile.hasChildren ? " is-parent" : ""}${!largeLabel ? " is-compact" : ""}${node.synthetic ? " is-synthetic" : ""}${isSelected ? " is-selected" : ""}${!matches ? " is-dimmed" : ""}`}
-              style={style}
-            >
-              {node.entry ? (
-                <button
-                  type="button"
-                  className={`treemap-hit${tile.hasChildren ? " is-header" : ""}`}
-                  ref={(element) => {
-                    if (element) buttons.current.set(node.id, element);
-                    else buttons.current.delete(node.id);
-                  }}
-                  tabIndex={tabPath === node.id ? 0 : -1}
-                  aria-label={label}
-                  aria-description={entrySummary?.(node.entry)}
-                  aria-pressed={isSelected}
-                  onClick={() => select(node.entry!, tile)}
-                  onDoubleClick={() => activate(node.entry!)}
-                  onKeyDown={(event) => moveFocus(event, tile)}
-                  {...tooltipEvents}
-                >
-                  {visibleLabel && (
-                    <span className="treemap-tile-label">
-                      <span className="treemap-tile-name">
-                        {largeLabel &&
-                          !tile.hasChildren &&
-                          (node.entry.kind === "file" ? (
-                            <File size={12} />
-                          ) : (
-                            <Folder size={12} />
-                          ))}
-                        <span className="treemap-name-text">{node.name}</span>
-                      </span>
-                      {(largeLabel ||
-                        (tile.hasChildren && tile.width > 120)) && (
-                        <span className="treemap-tile-size">
-                          {metric === "growth" ? "+" : ""}{sizeLabel(node.value, locale)}
-                        </span>
-                      )}
-                    </span>
-                  )}
-                  {!tile.hasChildren &&
-                    tile.width > 100 &&
-                    tile.height > 85 && (
-                      <span className="treemap-tile-percent">
-                        {percent(node.value)}
-                      </span>
-                    )}
-                  {!tile.hasChildren &&
-                    tile.width > 130 &&
-                    tile.height > 110 && (
-                      <ArrowUpRight
-                        className="treemap-open-mark"
-                        size={15}
-                        aria-hidden="true"
-                      />
-                    )}
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  className="treemap-hit treemap-synthetic-hit"
-                  ref={(element) => { if (element) buttons.current.set(node.id, element); else buttons.current.delete(node.id); }}
-                  tabIndex={tabPath === node.id ? 0 : -1}
-                  aria-label={label}
-                  onClick={() => expand(node)}
-                  onKeyDown={(event) => moveFocus(event, tile)}
-                  {...tooltipEvents}
-                >
-                  {visibleLabel && (
-                    <span className="treemap-tile-label">
-                      <span className="treemap-tile-name">
-                        {tile.width >= 100 && <Layers size={12} aria-hidden="true" />}
-                        <span className="treemap-name-text">{nodeName(node)}</span>
-                      </span>
-                      {largeLabel && (
-                        <span className="treemap-tile-size">{metric === "growth" ? "+" : ""}{sizeLabel(node.value, locale)}</span>
-                      )}
-                      {tile.width >= 145 && tile.height >= 86 && (
-                        <span className="treemap-tile-action">{syntheticAction(node)}</span>
-                      )}
-                    </span>
-                  )}
-                </button>
-              )}
-            </div>
-          );
-        })}
+        <TreemapTileGrid
+          tiles={tiles}
+          chosenPath={chosenPath}
+          tabPath={tabPath}
+          normalizedQuery={normalizedQuery}
+          locale={locale}
+          metric={metric}
+          metricLabel={metricLabel}
+          isChange={isChange}
+          showCoverage={showCoverage}
+          mappedBytes={mappedBytes}
+          buttonsRef={buttons}
+          entrySummary={entrySummary}
+          onSelectTile={select}
+          onActivateEntry={activate}
+          onExpandNode={expand}
+          onTileKeyDown={moveFocus}
+          onTileFocus={handleTileFocus}
+          onTileBlur={handleTileBlur}
+          onTilePointerMove={handleTilePointerMove}
+          onTilePointerLeave={handleTilePointerLeave}
+        />
         {hover && hover.tile.node.id !== chosenPath && (
           <div ref={tooltipRef} className="treemap-tooltip" role="tooltip">
             <strong>{nodeName(hover.tile.node)}</strong>

@@ -6,6 +6,7 @@ const { execFile } = require('node:child_process');
 const { randomUUID } = require('node:crypto');
 const { promisify } = require('node:util');
 const { isApplicationPath } = require('./app-icons.cjs');
+const { readPlistFile, readPlistStringFast } = require('./plist-reader.cjs');
 
 const run = promisify(execFile);
 const PLAN_TTL = 5 * 60_000;
@@ -95,23 +96,38 @@ async function inspectPath(target) {
 }
 
 async function readPlistString(plist, key) {
-  const { stdout, stderr } = await run('/usr/bin/plutil', [
-    '-extract', key, 'raw', '-expect', 'string', '-n', '-o', '-', '--', plist,
-  ], COMMAND_OPTIONS);
-  if (stderr) throw new Error('无法读取应用的 Info.plist');
-  return stdout;
+  return readPlistStringFast(plist, key, { maxBytes: MAX_PLIST_BYTES });
 }
 
 async function readBundleId(plist, plistString) {
+  if (plistString === readPlistString) {
+    try {
+      const dict = await readPlistFile(plist, {
+        keys: ['CFBundleIdentifier'],
+        maxBytes: MAX_PLIST_BYTES,
+        stringsOnly: true,
+      });
+      const id = dict?.CFBundleIdentifier;
+      return typeof id === 'string' ? id : undefined;
+    } catch {
+      throw new Error(SHARED_UNAVAILABLE);
+    }
+  }
   try {
     return await plistString(plist, 'CFBundleIdentifier');
   } catch {
     // Some package-shaped folders have a valid plist with no bundle identifier.
-    const { stdout, stderr } = await run('/usr/bin/plutil', ['-convert', 'json', '-o', '-', '--', plist],
-      COMMAND_OPTIONS);
-    if (stderr) throw new Error(SHARED_UNAVAILABLE);
-    const id = JSON.parse(stdout)?.CFBundleIdentifier;
-    return typeof id === 'string' ? id : undefined;
+    try {
+      const dict = await readPlistFile(plist, {
+        keys: ['CFBundleIdentifier'],
+        maxBytes: MAX_PLIST_BYTES,
+        stringsOnly: true,
+      });
+      const id = dict?.CFBundleIdentifier;
+      return typeof id === 'string' ? id : undefined;
+    } catch {
+      throw new Error(SHARED_UNAVAILABLE);
+    }
   }
 }
 
@@ -359,10 +375,24 @@ function createAppUninstaller({
     }
     let bundleId, type, executableName;
     try {
-      [bundleId, type, executableName] = await Promise.all([
-        plistString(plist, 'CFBundleIdentifier'), plistString(plist, 'CFBundlePackageType'),
-        plistString(plist, 'CFBundleExecutable'),
-      ]);
+      if (plistString === readPlistString) {
+        const dict = await readPlistFile(plist, {
+          keys: ['CFBundleIdentifier', 'CFBundlePackageType', 'CFBundleExecutable'],
+          maxBytes: MAX_PLIST_BYTES,
+          stringsOnly: true,
+        });
+        bundleId = dict?.CFBundleIdentifier;
+        type = dict?.CFBundlePackageType;
+        executableName = dict?.CFBundleExecutable;
+        if (typeof bundleId !== 'string' || typeof type !== 'string' || typeof executableName !== 'string') {
+          throw new Error('missing plist keys');
+        }
+      } else {
+        [bundleId, type, executableName] = await Promise.all([
+          plistString(plist, 'CFBundleIdentifier'), plistString(plist, 'CFBundlePackageType'),
+          plistString(plist, 'CFBundleExecutable'),
+        ]);
+      }
     } catch {
       throw new Error('无法验证应用的 Info.plist');
     }

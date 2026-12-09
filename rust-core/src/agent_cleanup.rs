@@ -33,6 +33,25 @@ const EXECUTE_SECONDS: u64 = 120;
 const PLAN_SECONDS: u64 = 600;
 const BATCH: usize = 256;
 const BATCH_ALLOCATED_BYTES: u64 = 16 * 1024 * 1024;
+const GUARD_INTERVAL: Duration = Duration::from_secs(2);
+#[cfg(test)]
+thread_local! {
+    static TEST_GUARD_INTERVAL: std::cell::Cell<Duration> = const { std::cell::Cell::new(GUARD_INTERVAL) };
+}
+
+#[cfg(test)]
+fn ps_denied_by_test_environment() -> bool {
+    use std::process::Stdio;
+    ps_command().is_ok_and(|mut command| {
+        command
+            .args(["-p", &std::process::id().to_string(), "-o", "pid="])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_err_and(|error| error.raw_os_error() == Some(libc::EPERM))
+    })
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GuardDisposition {
@@ -1431,6 +1450,10 @@ impl AgentCleanup {
             }
             let quarantine = open_child(&root, OsStr::new(&quarantine_name))?;
             let mut last_check = Instant::now();
+            #[cfg(not(test))]
+            let guard_interval = GUARD_INTERVAL;
+            #[cfg(test)]
+            let guard_interval = TEST_GUARD_INTERVAL.get();
             let mut incoming_snapshot = None;
             for (index, entry) in plan.entries.iter().enumerate() {
                 check_budget(cancel, started, EXECUTE_SECONDS)?;
@@ -1447,26 +1470,20 @@ impl AgentCleanup {
                     receipt["protectionEvidence"] = json!(protection);
                     self.publish(job_id, receipt.clone());
                 }
-                if index > 0 && last_check.elapsed() > Duration::from_secs(2) {
+                let timer_due = index > 0 && last_check.elapsed() > guard_interval;
+                let batch_due = index % BATCH == 0
+                    || batch_allocated >= BATCH_ALLOCATED_BYTES
+                    || (batch_allocated > 0
+                        && entry.allocated > BATCH_ALLOCATED_BYTES.saturating_sub(batch_allocated));
+                if timer_due {
                     let (_, current_root) = safe_root(&plan.root)?;
                     if !plan.root_identity.same_object(&Identity::metadata(
                         &current_root.metadata().map_err(|e| e.to_string())?,
                     )) {
                         return Err("Selected cache directory was replaced during execution; remaining files retained".into());
                     }
-                    incoming_snapshot = Some(self.execution_reference_check(
-                        plan,
-                        authorized_scope,
-                        &mut receipt,
-                    )?);
-                    check_budget(cancel, started, EXECUTE_SECONDS)?;
-                    last_check = Instant::now();
                 }
-                if index % BATCH == 0
-                    || batch_allocated >= BATCH_ALLOCATED_BYTES
-                    || (batch_allocated > 0
-                        && entry.allocated > BATCH_ALLOCATED_BYTES.saturating_sub(batch_allocated))
-                {
+                if batch_due {
                     #[cfg(test)]
                     if index > 0 {
                         let hook = self
@@ -1496,6 +1513,10 @@ impl AgentCleanup {
                     protection.revalidation.successful_reloads += u64::from(reloaded);
                     max_batch_allocated = max_batch_allocated.max(batch_allocated);
                     batch_allocated = 0;
+                }
+                // Both triggers guard this same mutation. At a batch boundary
+                // take the single fresh observation after batch revalidation.
+                if timer_due || batch_due {
                     incoming_snapshot = Some(self.execution_reference_check(
                         plan,
                         authorized_scope,
@@ -1503,6 +1524,8 @@ impl AgentCleanup {
                     )?);
                     check_budget(cancel, started, EXECUTE_SECONDS)?;
                     last_check = Instant::now();
+                }
+                if batch_due {
                     if let Some(goal) = &context.goal {
                         let available = goal.available()?;
                         receipt["goalAvailableBytes"] = json!(available);
@@ -2211,6 +2234,41 @@ mod tests {
         }
     }
     #[test]
+    fn timer_and_byte_batch_boundary_share_one_fresh_reference_check() {
+        let f = Fixture::new();
+        let target = f.target();
+        let first = target.join("debug/deps/first.o");
+        fs::write(&first, vec![0x5a; BATCH_ALLOCATED_BYTES as usize]).unwrap();
+        File::open(&first)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1))
+            .unwrap();
+        fs::write(target.join("debug/deps/second.o"), b"owned cache").unwrap();
+        let service = f.service(true);
+        let previewed = preview(&service, &target, "rust_target");
+        let plan = service.inner.registry.lock().unwrap().plans
+            [previewed["planId"].as_str().unwrap()]
+        .clone();
+        assert_eq!(plan.entries.len(), 2);
+        assert!(plan.entries[0].allocated >= BATCH_ALLOCATED_BYTES);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let job = id().unwrap();
+        service
+            .insert(
+                &job,
+                json!({"jobId":job,"state":"executing"}),
+                cancel.clone(),
+            )
+            .unwrap();
+        let previous = TEST_GUARD_INTERVAL.replace(Duration::ZERO);
+        service.run_execution(&job, &plan, &cancel, || Ok(()));
+        TEST_GUARD_INTERVAL.set(previous);
+        let receipt = wait(&service, &job);
+        assert_eq!(receipt["deletedFiles"], 2, "{receipt}");
+        assert_eq!(receipt["referenceInspectionAttempts"], 2, "{receipt}");
+        assert_eq!(receipt["successfulReferenceChecks"], 2, "{receipt}");
+    }
+    #[test]
     fn cancellation_at_batch_reference_acquisition_prevents_the_next_mutation() {
         let f = Fixture::new();
         let target = f.target();
@@ -2317,10 +2375,25 @@ mod tests {
         }));
         let receipt = execute(&service, &previewed);
         assert_eq!(receipt["state"], "partial", "{receipt}");
-        assert_eq!(
-            receipt["failureDisposition"], "observed_active",
-            "{receipt}"
-        );
+        if ps_denied_by_test_environment() {
+            assert_eq!(
+                receipt["failureDisposition"], "inspection_unavailable",
+                "{receipt}"
+            );
+            assert_eq!(receipt["successfulReferenceChecks"], 1, "{receipt}");
+            assert!(
+                receipt["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Operation not permitted"),
+                "{receipt}"
+            );
+        } else {
+            assert_eq!(
+                receipt["failureDisposition"], "observed_active",
+                "{receipt}"
+            );
+        }
         assert_eq!(receipt["deletedFiles"], BATCH);
         assert!(target.join(&plan.entries[BATCH].relative).exists());
         assert!(target.join(&plan.entries[BATCH + 1].relative).exists());
@@ -2450,7 +2523,14 @@ mod tests {
         fs::write(&file, b"owned fixture").unwrap();
         let s = f.service(true);
         *s.inner.process_guard.lock().unwrap() = None;
-        s.process_check(&target).unwrap();
+        let ps_denied = ps_denied_by_test_environment();
+        if ps_denied {
+            let failure = s.process_check_detail(&target).unwrap_err();
+            assert_eq!(failure.disposition, GuardDisposition::InspectionUnavailable);
+            assert!(failure.message.contains("Operation not permitted"));
+        } else {
+            s.process_check(&target).unwrap();
+        }
         let mut child = Command::new("/bin/sleep")
             .arg("5")
             .stdin(File::open(&file).unwrap())
@@ -2460,8 +2540,13 @@ mod tests {
         let _ = child.kill();
         let _ = child.wait();
         let failure = outcome.unwrap_err();
-        assert_eq!(failure.disposition, GuardDisposition::ObservedActive);
-        assert!(failure.message.contains("open path"));
+        if ps_denied {
+            assert_eq!(failure.disposition, GuardDisposition::InspectionUnavailable);
+            assert!(failure.message.contains("Operation not permitted"));
+        } else {
+            assert_eq!(failure.disposition, GuardDisposition::ObservedActive);
+            assert!(failure.message.contains("open path"));
+        }
     }
     #[test]
     fn coordination_runs_off_request_thread_and_cancel_precedes_mutation() {

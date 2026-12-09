@@ -166,22 +166,26 @@ function invokeCore(method, params = {}) {
           else activeScanIds.delete(value?.scanId);
         }
         if (Array.isArray(value?.applications)) {
-          Promise.all([
-            uninstallInventory.filter(value.applications),
-            uninstallInventory.isStale(value.startedAtMs),
-          ]).then(([candidates, usageStale]) => {
-            appUninstaller.rememberApplications(candidates, value.applicationCopiesTruncated);
-            const applications = appUninstaller.listApplications(candidates, value.viewPath);
-            if (!usageStale && value.status === 'complete') {
-              for (const measured of applications) {
-                appMeasurements.delete(measured.path);
-                appMeasurements.set(measured.path, measured);
+          if (value.applications.length === 0 && value.status === 'running') {
+            resolve({ ...value, usageStale: false });
+          } else {
+            Promise.all([
+              value.applications.length ? uninstallInventory.filter(value.applications) : Promise.resolve(value.applications),
+              uninstallInventory.isStale(value.startedAtMs),
+            ]).then(([candidates, usageStale]) => {
+              appUninstaller.rememberApplications(candidates, value.applicationCopiesTruncated);
+              const applications = appUninstaller.listApplications(candidates, value.viewPath);
+              if (!usageStale && value.status === 'complete') {
+                for (const measured of applications) {
+                  appMeasurements.delete(measured.path);
+                  appMeasurements.set(measured.path, measured);
+                }
+                while (appMeasurements.size > 4096) appMeasurements.delete(appMeasurements.keys().next().value);
               }
-              while (appMeasurements.size > 4096) appMeasurements.delete(appMeasurements.keys().next().value);
-            }
-            appIcons.rememberApplications(applications);
-            resolve({ ...value, applications, usageStale });
-          }).catch(reject);
+              appIcons.rememberApplications(applications);
+              resolve({ ...value, applications, usageStale });
+            }).catch(reject);
+          }
         } else resolve(value);
       },
       reject: (error) => { clearTimeout(timeout); reject(error); },

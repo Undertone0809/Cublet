@@ -634,24 +634,35 @@ export default function MacApp() {
   )?.path;
   const currentPath = scan?.roots.length === 1 ? scan.roots[0] : undefined;
   const showDirectory = page === "explorer" && explorerLayout === "list" && !!currentPath;
-  const rootEntries = (scan?.entries ?? [])
-    .filter((e) => scan?.roots.includes(e.parentPath))
-    .sort((a, b) => b.allocatedBytes - a.allocatedBytes);
-  const visibleEntries = (
-    tab === "files"
-      ? (scan?.entries ?? []).filter((e) => e.kind === "file")
-      : rootEntries.filter((e) => e.kind !== "file")
-  )
-    .filter((e) =>
-      `${e.name} ${e.path}`.toLowerCase().includes(query.toLowerCase()),
+  const rootEntries = useMemo(
+    () =>
+      (scan?.entries ?? [])
+        .filter((e) => scan?.roots.includes(e.parentPath))
+        .sort((a, b) => b.allocatedBytes - a.allocatedBytes),
+    [scan?.entries, scan?.roots],
+  );
+  const visibleEntries = useMemo(() => {
+    const lowerQuery = query.toLowerCase();
+    return (
+      tab === "files"
+        ? (scan?.entries ?? []).filter((e) => e.kind === "file")
+        : rootEntries.filter((e) => e.kind !== "file")
     )
-    .sort((a, b) => b.allocatedBytes - a.allocatedBytes);
+      .filter((e) =>
+        !lowerQuery || `${e.name} ${e.path}`.toLowerCase().includes(lowerQuery),
+      )
+      .sort((a, b) => b.allocatedBytes - a.allocatedBytes);
+  }, [tab, scan?.entries, rootEntries, query]);
   const applications = applicationSearch?.applications ?? [];
   const appQuery = applicationQuery.trim().toLowerCase();
-  const apps = applications
-    .filter((app) => `${app.name} ${app.bundleId ?? ""} ${app.path}`.toLowerCase().includes(appQuery))
-    .map((app) => ({ ...app, totalBytes: app.bundleBytes + app.supportBytes }))
-    .sort((a, b) => (b.sharedData ? b.bundleBytes : b.totalBytes) - (a.sharedData ? a.bundleBytes : a.totalBytes));
+  const apps = useMemo(
+    () =>
+      applications
+        .filter((app) => !appQuery || `${app.name} ${app.bundleId ?? ""} ${app.path}`.toLowerCase().includes(appQuery))
+        .map((app) => ({ ...app, totalBytes: app.bundleBytes + app.supportBytes }))
+        .sort((a, b) => (b.sharedData ? b.bundleBytes : b.totalBytes) - (a.sharedData ? a.bundleBytes : a.totalBytes)),
+    [applications, appQuery],
+  );
   const appSelectionScope = "applications";
   const selectedApps = [...applicationKnown.current.values()].filter(({ path }) =>
     appSelection.scope === appSelectionScope && appSelection.paths.has(path),

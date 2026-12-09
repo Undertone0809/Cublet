@@ -3104,7 +3104,25 @@ version='0.0.0'
             .unwrap();
         let result = f.wait(response["operationId"].as_str().unwrap());
         assert_eq!(result["deletedFiles"], 0, "{result}");
-        assert_eq!(result["coverage"]["protectedCandidates"], 1, "{result}");
+        if super::super::ps_denied_by_test_environment() {
+            assert_eq!(result["coverage"]["protectedCandidates"], 0, "{result}");
+            assert_eq!(
+                result["protectionEvidence"]["references"]["unavailableChildren"], 1,
+                "{result}"
+            );
+            assert!(
+                result["errors"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|error| error
+                        .as_str()
+                        .is_some_and(|error| error.contains("Operation not permitted"))),
+                "{result}"
+            );
+        } else {
+            assert_eq!(result["coverage"]["protectedCandidates"], 1, "{result}");
+        }
         assert_eq!(result["protectionEvidence"]["execution"]["notReached"], 1);
         assert_eq!(result["protectionEvidence"]["execution"]["gitInspected"], 0);
         assert_eq!(result["protectionEvidence"]["execution"]["noMarker"], 0);

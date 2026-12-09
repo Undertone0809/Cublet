@@ -136,11 +136,13 @@ fn bounded_output_with_limit(
             err = data;
         }
     }
+    let mut delay = Duration::from_micros(500);
     let status = loop {
         if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
             break status;
         }
-        if started.elapsed() >= timeout {
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
             #[cfg(unix)]
             {
                 unsafe extern "C" {
@@ -156,12 +158,23 @@ fn bounded_output_with_limit(
                 "Operation timed out; helper termination requested. Rescan before retrying".into(),
             );
         }
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(delay.min(remaining));
+        delay = next_poll_delay(delay);
     };
     Ok(Output {
         status,
         stdout: out,
         stderr: err,
+    })
+}
+
+fn next_poll_delay(delay: Duration) -> Duration {
+    Duration::from_micros(match delay.as_micros() {
+        0..=500 => 1_000,
+        501..=1_000 => 2_000,
+        1_001..=2_000 => 5_000,
+        2_001..=5_000 => 10_000,
+        _ => 20_000,
     })
 }
 
@@ -189,6 +202,14 @@ pub fn counts() -> Result<(usize, usize), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn process_exit_polling_backs_off_to_the_previous_ceiling() {
+        let mut delay = Duration::from_micros(500);
+        for expected in [1_000, 2_000, 5_000, 10_000, 20_000, 20_000] {
+            delay = next_poll_delay(delay);
+            assert_eq!(delay, Duration::from_micros(expected));
+        }
+    }
     #[test]
     fn configured_ps_program_validates_paths_without_environment_changes() {
         assert!(ps_command_for(Some("ps".into())).is_err());

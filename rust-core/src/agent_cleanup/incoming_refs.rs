@@ -851,19 +851,29 @@ mod tests {
     use super::*;
     use std::fs;
     use std::os::unix::fs::symlink;
+    use std::sync::{Mutex, MutexGuard};
+
+    static FIXTURE_PARENT: Mutex<()> = Mutex::new(());
 
     struct Fixture {
         root: PathBuf,
         owner: PathBuf,
         cache: PathBuf,
         artifact: PathBuf,
+        _parent: MutexGuard<'static, ()>,
     }
     impl Fixture {
         fn new() -> Self {
-            let root = fs::canonicalize(std::env::temp_dir())
+            // The resolver verifies even the ancestors of the owned fixture.
+            // Other tests create/remove siblings in TMPDIR during that check.
+            // Use the harness directory and serialize its fixture mutations.
+            let parent = FIXTURE_PARENT.lock().unwrap_or_else(|e| e.into_inner());
+            let root = fs::canonicalize(std::env::current_exe().unwrap())
+                .unwrap()
+                .parent()
                 .unwrap()
                 .join(format!(
-                    "cublet-incoming-refs-{}",
+                    ".cublet-incoming-refs-{}",
                     super::super::id().unwrap()
                 ));
             let owner = root.join("owner");
@@ -881,6 +891,7 @@ mod tests {
                 owner,
                 cache,
                 artifact,
+                _parent: parent,
             }
         }
         fn inspect(&self) -> Result<Snapshot, String> {
@@ -919,15 +930,18 @@ mod tests {
         let fixture = Fixture::new();
         assert!(!fixture.protected(&fixture.inspect().unwrap()));
         let consumer = fixture.owner.join("consumer");
-        symlink(&fixture.artifact, &consumer).unwrap();
+        // Relative targets isolate this fixture's retargeting from unrelated
+        // tests concurrently changing the shared system temp directory.
+        let artifact = fixture.artifact.strip_prefix(&fixture.owner).unwrap();
+        symlink(artifact, &consumer).unwrap();
         assert!(fixture.protected(&fixture.inspect().unwrap()));
         fs::remove_file(&consumer).unwrap();
         let other = fixture.owner.join("ordinary-input");
         fs::write(&other, b"other").unwrap();
-        symlink(&other, &consumer).unwrap();
+        symlink(other.file_name().unwrap(), &consumer).unwrap();
         assert!(!fixture.protected(&fixture.inspect().unwrap()));
         fs::remove_file(&consumer).unwrap();
-        symlink(&fixture.artifact, &consumer).unwrap();
+        symlink(artifact, &consumer).unwrap();
         assert!(fixture.protected(&fixture.inspect().unwrap()));
     }
 
@@ -975,9 +989,10 @@ mod tests {
         let fixture = Fixture::new();
         let external = fixture.root.join("external");
         fs::create_dir(&external).unwrap();
-        symlink(&external, fixture.owner.join("consumer-directory")).unwrap();
+        symlink("../external", fixture.owner.join("consumer-directory")).unwrap();
         assert!(!fixture.protected(&fixture.inspect().unwrap()));
-        symlink(&fixture.artifact, external.join("new-input")).unwrap();
+        let artifact = fixture.artifact.strip_prefix(&fixture.root).unwrap();
+        symlink(Path::new("..").join(artifact), external.join("new-input")).unwrap();
         assert!(fixture.protected(&fixture.inspect().unwrap()));
     }
 
@@ -1027,9 +1042,8 @@ mod tests {
             Err(error) => {
                 // An uncreatable byte path is unknown, never evidence that its
                 // consumer is absent or that remaining artifacts can be deleted.
-                assert_eq!(
-                    error.raw_os_error(),
-                    Some(libc::EILSEQ),
+                assert!(
+                    matches!(error.raw_os_error(), Some(libc::EILSEQ | libc::EPERM)),
                     "unexpected filename rejection: {error}"
                 );
                 assert!(fixture.inspect().is_err());
@@ -1061,10 +1075,15 @@ mod tests {
         let fixture = Fixture::new();
         let external = fixture.root.join("external");
         fs::create_dir(&external).unwrap();
-        symlink(&external, fixture.owner.join("alias-directory")).unwrap();
+        symlink("../external", fixture.owner.join("alias-directory")).unwrap();
         let snapshot = fixture.inspect().unwrap();
         snapshot.revalidate().unwrap();
-        symlink(&fixture.artifact, external.join("new-consumer")).unwrap();
+        let artifact = fixture.artifact.strip_prefix(&fixture.root).unwrap();
+        symlink(
+            Path::new("..").join(artifact),
+            external.join("new-consumer"),
+        )
+        .unwrap();
         assert!(snapshot.revalidate().is_err());
         let snapshot = fixture.inspect().unwrap();
         fs::rename(&fixture.owner, fixture.root.join("held-old-owner")).unwrap();

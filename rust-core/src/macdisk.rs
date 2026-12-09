@@ -1,7 +1,13 @@
 //! Read-only, bounded Mac disk inventory. Byte totals use allocated filesystem blocks.
 use serde::{Deserialize, Serialize};
+mod cache_codec;
+#[cfg(test)]
+use cache_codec::decode_cache_bytes;
+mod descriptors;
+use descriptors::{OpenSlot, ScanBudget};
 pub(crate) mod history;
 mod incremental;
+mod plist;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 #[cfg(target_os = "macos")]
@@ -10,13 +16,12 @@ use std::os::darwin::fs::MetadataExt as DarwinMetadataExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_ISSUES: usize = 100;
 const MAX_LARGE_FILES: usize = 100;
-const WORKERS: usize = scan_parameter(option_env!("MSM_BENCH_WORKERS"), 4, 1, 4);
 const FILE_BATCH_SIZE: usize = scan_parameter(option_env!("MSM_BENCH_BATCH"), 2048, 32, 2048);
 #[cfg(target_os = "macos")]
 const BULK_BUFFER_BYTES: usize = scan_parameter(
@@ -27,7 +32,12 @@ const BULK_BUFFER_BYTES: usize = scan_parameter(
 );
 const PUBLISH_MS: usize = scan_parameter(option_env!("MSM_BENCH_PUBLISH"), 80, 40, 400);
 const QUEUED_JOBS: usize = 24;
-const CACHE_VERSION: u32 = 3;
+const MAX_DIRECTORY_HANDLES: usize = 64;
+const SHARE_DEPTH: usize = 4;
+const INVENTORY_BATCH: usize = 256;
+const LEGACY_CACHE_VERSION: u32 = 3;
+const CACHE_VERSION: u32 = 4;
+const MAX_SNAPSHOT_ROOTS: usize = 8;
 const INDEX_POLICY_VERSION: u32 = 2;
 #[cfg(test)]
 const MAX_INDEX_DIRECTORIES: usize = 100_000;
@@ -83,7 +93,111 @@ const fn scan_parameter(value: Option<&str>, fallback: usize, min: usize, max: u
     }
 }
 
+fn scan_workers() -> usize {
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(1, 4));
+    let workers = scan_parameter(option_env!("MSM_BENCH_WORKERS"), workers, 1, 8);
+    #[cfg(any(test, feature = "benchmark"))]
+    if let Ok(override_value) = std::env::var("MSM_BENCH_WORKERS") {
+        return scan_parameter(Some(&override_value), workers, 1, 8);
+    }
+    workers
+}
+
 type DirectoryIndex = HashMap<String, DiskEntry>;
+
+/// Resident-only navigation. Persistence, admission and checkpoint formats use
+/// the directory rows, not this derived index.
+#[derive(Default)]
+struct ResidentDirectoryIndex {
+    rows: DirectoryIndex,
+    adjacency: OnceLock<ParentAdjacency>,
+}
+#[derive(Default)]
+struct ParentAdjacency {
+    children_by_parent: HashMap<String, Vec<String>>,
+    noncanonical_keys: usize,
+}
+impl From<DirectoryIndex> for ResidentDirectoryIndex {
+    fn from(rows: DirectoryIndex) -> Self {
+        Self {
+            rows,
+            adjacency: OnceLock::new(),
+        }
+    }
+}
+impl std::ops::Deref for ResidentDirectoryIndex {
+    type Target = DirectoryIndex;
+    fn deref(&self) -> &DirectoryIndex {
+        &self.rows
+    }
+}
+#[cfg(test)]
+impl std::ops::DerefMut for ResidentDirectoryIndex {
+    fn deref_mut(&mut self) -> &mut DirectoryIndex {
+        self.adjacency.take();
+        &mut self.rows
+    }
+}
+impl ResidentDirectoryIndex {
+    fn adjacency(&self) -> &ParentAdjacency {
+        self.adjacency.get_or_init(|| {
+            let mut adjacency = ParentAdjacency::default();
+            for (path, row) in &self.rows {
+                adjacency.noncanonical_keys += usize::from(path != &row.path);
+                adjacency.add(path, &row.parent_path);
+            }
+            adjacency
+        })
+    }
+
+    fn insert(&mut self, path: String, row: DiskEntry) {
+        if let Some(adjacency) = self.adjacency.get_mut() {
+            let old_row = self.rows.get(&path);
+            adjacency.noncanonical_keys -= usize::from(old_row.is_some_and(|old| path != old.path));
+            adjacency.noncanonical_keys += usize::from(path != row.path);
+            match old_row {
+                Some(old) if old.parent_path == row.parent_path => {}
+                old => {
+                    if let Some(siblings) =
+                        old.and_then(|old| adjacency.children_by_parent.get_mut(&old.parent_path))
+                    {
+                        if let Some(position) = siblings.iter().position(|key| key == &path) {
+                            siblings.swap_remove(position);
+                        }
+                    }
+                    adjacency.add(&path, &row.parent_path);
+                }
+            }
+        }
+        self.rows.insert(path, row);
+    }
+
+    fn extend(&mut self, rows: impl IntoIterator<Item = (String, DiskEntry)>) {
+        for (path, row) in rows {
+            self.insert(path, row);
+        }
+    }
+
+    fn children(&self, parent: &str) -> impl Iterator<Item = &DiskEntry> {
+        self.adjacency()
+            .children_by_parent
+            .get(parent)
+            .into_iter()
+            .flatten()
+            .filter_map(|path| self.rows.get(path))
+    }
+}
+
+impl ParentAdjacency {
+    fn add(&mut self, path: &str, parent: &str) {
+        if let Some(siblings) = self.children_by_parent.get_mut(parent) {
+            siblings.push(path.to_owned());
+        } else {
+            self.children_by_parent
+                .insert(parent.to_owned(), vec![path.to_owned()]);
+        }
+    }
+}
 
 /// Historical file identities have an independent allowance: ordinary files
 /// must never displace directory summaries. Counters, including zero attributed
@@ -414,7 +528,8 @@ struct Run {
     snapshot: Mutex<DiskScan>,
     cancelled: AtomicBool,
     measurement_gap: AtomicBool,
-    index: Mutex<DirectoryIndex>,
+    index: Mutex<ResidentDirectoryIndex>,
+    lazy_index: Option<LazyResidentIndex>,
     file_details: Mutex<FileDetails>,
     file_details_full: AtomicBool,
     file_detail_limit_mib: u64,
@@ -426,6 +541,71 @@ struct Run {
     finalized: AtomicBool,
     managed: bool,
     recorder: Mutex<Option<incremental::Recorder>>,
+}
+struct LazyResidentIndex {
+    locator: cache_codec::IndexLocator,
+    state: Mutex<LazyIndexState>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LazyIndexState {
+    Pending,
+    Loaded,
+    Invalid,
+}
+
+fn ensure_resident_index(run: &Run) -> bool {
+    ensure_resident_index_with_storage(run, || cache_storage_lock().lock())
+}
+
+fn ensure_resident_index_with_storage(
+    run: &Run,
+    lock_storage: impl FnOnce() -> Result<CacheStorageGuard<'static>, String>,
+) -> bool {
+    let Some(lazy) = &run.lazy_index else {
+        return true;
+    };
+    let Ok(state) = lazy.state.lock() else {
+        return false;
+    };
+    match *state {
+        LazyIndexState::Loaded => return true,
+        LazyIndexState::Invalid => return false,
+        LazyIndexState::Pending => {}
+    }
+    drop(state);
+    let Ok(storage) = lock_storage() else {
+        // Another process may be publishing a snapshot. A failure to acquire
+        // storage says nothing about the locator and must not settle it.
+        return lazy
+            .state
+            .lock()
+            .is_ok_and(|state| *state == LazyIndexState::Loaded);
+    };
+    // Storage precedes state when both are held. A concurrent caller may
+    // have settled the locator while we were acquiring storage.
+    let Ok(mut state) = lazy.state.lock() else {
+        return false;
+    };
+    match *state {
+        LazyIndexState::Loaded => return true,
+        LazyIndexState::Invalid => return false,
+        LazyIndexState::Pending => {}
+    }
+    let rows = lazy.locator.read();
+    drop(storage);
+    let Some(rows) = rows else {
+        // Eviction, a different generation, or an unreadable payload is final
+        // once storage is locked. Never load another generation into this run.
+        *state = LazyIndexState::Invalid;
+        return false;
+    };
+    let Ok(mut index) = run.index.lock() else {
+        *state = LazyIndexState::Invalid;
+        return false;
+    };
+    *index = rows.into();
+    *state = LazyIndexState::Loaded;
+    true
 }
 #[derive(Clone)]
 struct CachedComparison {
@@ -634,8 +814,30 @@ fn string(path: &Path) -> String {
 fn scope_note() -> String {
     "Capacity covers the filesystem; analysis covers only the listed roots. Allocated bytes are filesystem blocks, exclude skipped cloud placeholders and unreadable paths, and may differ from APFS physical usage because of clones, compression and snapshots. Directory rows are summaries; file rows are only the source scan's largest-file samples. App attribution includes only exact associated directory names and is partial.".into()
 }
+#[cfg(not(test))]
 fn home() -> Result<PathBuf, String> {
     dirs::home_dir().ok_or_else(|| "Cannot locate home directory".into())
+}
+#[cfg(test)]
+fn home() -> Result<PathBuf, String> {
+    static FIXTURE: OnceLock<Result<PathBuf, String>> = OnceLock::new();
+    // The MCP fixture runs a test subprocess with its own home and temp root.
+    if let Some(home) = dirs::home_dir().filter(|path| path.starts_with(std::env::temp_dir())) {
+        return Ok(home);
+    }
+    // Scoped audit tests need a real, approved Home descendant. Use a private
+    // scratch home instead of creating or scanning fixtures in the user's Home.
+    // macOS's canonical temp directory is under /private, which basic mode
+    // intentionally excludes even for the account's own files.
+    FIXTURE
+        .get_or_init(|| {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("target")
+                .join(format!("macdisk-test-home-{}", std::process::id()));
+            fs::create_dir_all(&path).map_err(|e| e.to_string())?;
+            fs::canonicalize(path).map_err(|e| e.to_string())
+        })
+        .clone()
 }
 fn default_roots() -> Result<Vec<PathBuf>, String> {
     let mut roots = vec![home()?];
@@ -646,9 +848,52 @@ fn default_roots() -> Result<Vec<PathBuf>, String> {
 }
 pub fn disk_overview() -> Result<DiskOverview, String> {
     let home = home()?;
+    let (total, available) = filesystem_capacity(&home)?;
+    Ok(DiskOverview {
+        capacity: DiskCapacity {
+            path: string(&home),
+            total_bytes: total,
+            available_bytes: available,
+            used_bytes: total.saturating_sub(available),
+        },
+        default_roots: default_roots()?
+            .into_iter()
+            .map(|p| DiskRoot {
+                label: if p == home {
+                    "Home".into()
+                } else {
+                    "Applications".into()
+                },
+                path: string(&p),
+            })
+            .collect(),
+        scope_note: scope_note(),
+    })
+}
+#[cfg(unix)]
+fn filesystem_capacity(path: &Path) -> Result<(u64, u64), String> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| "Invalid filesystem capacity path")?;
+    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    if unsafe { libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) } != 0 {
+        return Err(format!(
+            "Cannot read filesystem capacity: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let stat = unsafe { stat.assume_init() };
+    let fragment = stat.f_frsize as u64;
+    Ok((
+        (stat.f_blocks as u64).saturating_mul(fragment),
+        (stat.f_bavail as u64).saturating_mul(fragment),
+    ))
+}
+#[cfg(not(unix))]
+fn filesystem_capacity(path: &Path) -> Result<(u64, u64), String> {
     // df is a constant-time filesystem statistics query, never a tree walk.
     let output = crate::processes::bounded_output(
-        Command::new("/bin/df").args(["-kP", &string(&home)]),
+        Command::new("/bin/df").arg("-kP").arg(path),
         Duration::from_secs(3),
     )
     .map_err(|e| format!("Cannot read filesystem capacity: {e}"))?;
@@ -671,28 +916,7 @@ pub fn disk_overview() -> Result<DiskOverview, String> {
             .map(|n| n.saturating_mul(1024))
             .map_err(|_| "Invalid filesystem capacity".into())
     };
-    let total = number(1)?;
-    let available = number(3)?;
-    Ok(DiskOverview {
-        capacity: DiskCapacity {
-            path: string(&home),
-            total_bytes: total,
-            available_bytes: available,
-            used_bytes: total.saturating_sub(available),
-        },
-        default_roots: default_roots()?
-            .into_iter()
-            .map(|p| DiskRoot {
-                label: if p == home {
-                    "Home".into()
-                } else {
-                    "Applications".into()
-                },
-                path: string(&p),
-            })
-            .collect(),
-        scope_note: scope_note(),
-    })
+    Ok((number(1)?, number(3)?))
 }
 #[cfg(test)]
 fn validated_roots(path: Option<String>) -> Result<Vec<PathBuf>, String> {
@@ -702,6 +926,18 @@ fn validated_roots(path: Option<String>) -> Result<Vec<PathBuf>, String> {
 // Pure lexical policy: never test protected locations to discover their permission.
 // Deliberately exclude whole Library/media trees in basic mode, since individual
 // app containers and privacy-controlled resources vary between macOS releases.
+const PROTECTED_ROOT_COMPONENTS: &[&str] =
+    &["library", "private", "volumes", "network", "system", "dev"];
+const PROTECTED_HOME_COMPONENTS: &[&str] = &[
+    "desktop",
+    "documents",
+    "downloads",
+    "library",
+    "pictures",
+    "music",
+    "movies",
+    ".trash",
+];
 fn protected_path_with_home(path: &Path, user_home: &Path) -> bool {
     let parts = |p: &Path| {
         p.components()
@@ -717,7 +953,7 @@ fn protected_path_with_home(path: &Path, user_home: &Path) -> bool {
     }
     let home_parts = parts_for_home(user_home);
     let starts = |prefix: &[String]| parts.starts_with(prefix);
-    if ["library", "private", "volumes", "network", "system", "dev"]
+    if PROTECTED_ROOT_COMPONENTS
         .iter()
         .any(|p| parts.first().is_some_and(|s| s == p))
     {
@@ -728,18 +964,7 @@ fn protected_path_with_home(path: &Path, user_home: &Path) -> bool {
     }
     if starts(&home_parts) {
         if let Some(first) = parts.get(home_parts.len()) {
-            if [
-                "desktop",
-                "documents",
-                "downloads",
-                "library",
-                "pictures",
-                "music",
-                "movies",
-                ".trash",
-            ]
-            .contains(&first.as_str())
-            {
+            if PROTECTED_HOME_COMPONENTS.contains(&first.as_str()) {
                 return true;
             }
         }
@@ -1042,7 +1267,7 @@ struct Cache {
 mod compact_index {
     use super::*;
     type Row = (String, u64, u64, u64, u64, bool);
-    pub fn row<'a>(path: &'a str, row: &DiskEntry) -> (&'a str, u64, u64, u64, u64, bool) {
+    fn row<'a>(path: &'a str, row: &DiskEntry) -> (&'a str, u64, u64, u64, u64, bool) {
         (
             path,
             row.allocated_bytes,
@@ -1112,7 +1337,7 @@ fn open_cache_file(path: &Path) -> Option<fs::File> {
     }
     let file = options.open(path).ok()?;
     let opened = file.metadata().ok()?;
-    if !opened.is_file() {
+    if !opened.is_file() || opened.len() > MAX_CACHE_FILE_BYTES {
         return None;
     }
     #[cfg(unix)]
@@ -1121,6 +1346,7 @@ fn open_cache_file(path: &Path) -> Option<fs::File> {
     }
     Some(file)
 }
+#[cfg(test)]
 fn read_cache_bytes(path: &Path) -> Option<Vec<u8>> {
     // A reader must not pin unlinked cache allocation while an evicting writer
     // reserves those supposedly freed blocks for a successor publication.
@@ -1138,21 +1364,35 @@ fn read_locked_cache_bytes(path: &Path) -> Option<Vec<u8>> {
     (bytes.len() as u64 <= MAX_CACHE_FILE_BYTES).then_some(bytes)
 }
 fn read_cache_at(path: &Path, key: &str, partial: bool) -> Option<Cache> {
-    let data = read_cache_bytes(path)?;
-    let mut value = decode_cache(&data, key, partial)?;
+    read_cache_view_at(path, key, partial, true)
+}
+fn read_cache_view_at(path: &Path, key: &str, partial: bool, with_details: bool) -> Option<Cache> {
+    // Readers cannot hold an unlinked cache inode while an evicting writer
+    // reserves those blocks for a successor publication.
+    let mut value = {
+        let _storage = cache_storage_lock().lock().ok()?;
+        read_locked_cache(path, key, partial, with_details)?
+    };
+    clean_cached_application_paths(&mut value.snapshot);
+    touch_cache(path);
+    Some(value)
+}
+fn clean_cached_application_paths(snapshot: &mut DiskScan) {
     // Older snapshots included these paths in application attribution.
     if let Ok(home) = home() {
         let caches = home.join("Library/Caches");
-        for app in &mut value.snapshot.applications {
+        for app in &mut snapshot.applications {
             app.associated_paths
                 .retain(|path| !Path::new(path).starts_with(&caches));
         }
     }
-    touch_cache(path);
+}
+fn read_locked_cache(path: &Path, key: &str, partial: bool, with_details: bool) -> Option<Cache> {
+    let mut value = cache_codec::read_cache(path, with_details)?;
+    validate_cached_scope(&mut value, key, partial)?;
     Some(value)
 }
-fn decode_cache(data: &[u8], key: &str, partial: bool) -> Option<Cache> {
-    let mut value: Cache = serde_json::from_slice(data).ok()?;
+fn validate_cached_scope(value: &mut Cache, key: &str, partial: bool) -> Option<()> {
     let expected_key = cache_key(
         &value
             .snapshot
@@ -1162,8 +1402,7 @@ fn decode_cache(data: &[u8], key: &str, partial: bool) -> Option<Cache> {
             .collect::<Vec<_>>(),
         key.starts_with("protected=true\n"),
     );
-    if value.version != CACHE_VERSION
-        || value.key != key
+    if value.key != key
         || expected_key != key
         || (!partial
             && (value.snapshot.status != "complete"
@@ -1176,11 +1415,14 @@ fn decode_cache(data: &[u8], key: &str, partial: bool) -> Option<Cache> {
         value.snapshot.coverage_complete = false;
         value.index_complete = false;
     }
-    Some(value)
+    Some(())
 }
+#[cfg(test)]
 fn read_cache(key: &str) -> Option<Cache> {
     for (path, partial) in [(cache_file(key)?, false), (checkpoint_file(key)?, true)] {
-        if let Some(value) = read_cache_at(&path, key, partial) {
+        // Browsing a completed scan uses its directory table. Historical file
+        // details are read from the exact archived endpoints by comparison.
+        if let Some(value) = read_cache_view_at(&path, key, partial, false) {
             if let Some(directory) = path.parent() {
                 let _ = trim_configured_cache(directory, Some(&path));
             }
@@ -1189,39 +1431,81 @@ fn read_cache(key: &str) -> Option<Cache> {
     }
     None
 }
-fn bounded_cache_bytes(value: &Cache, limit: u64) -> Option<Vec<u8>> {
-    struct BoundedBuffer {
-        bytes: Vec<u8>,
-        limit: u64,
-    }
-    impl std::io::Write for BoundedBuffer {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            if bytes.len() as u64 > self.limit.saturating_sub(self.bytes.len() as u64) {
-                return Err(std::io::Error::other(
-                    "Disk snapshot exceeds its cache budget",
-                ));
-            }
-            self.bytes.extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut buffer = BoundedBuffer {
-        bytes: Vec::new(),
-        limit,
-    };
-    serde_json::to_writer(&mut buffer, value).ok()?;
-    Some(buffer.bytes)
+struct ReopenedCache {
+    value: Cache,
+    locator: Option<cache_codec::IndexLocator>,
 }
+impl From<Cache> for ReopenedCache {
+    fn from(value: Cache) -> Self {
+        Self {
+            value,
+            locator: None,
+        }
+    }
+}
+fn read_reopened_cache_at(path: &Path, key: &str, partial: bool) -> Option<ReopenedCache> {
+    let (mut value, locator) = {
+        let _storage = cache_storage_lock().lock().ok()?;
+        let (mut value, mut locator) = cache_codec::read_reopen(path)?;
+        validate_cached_scope(&mut value, key, partial)?;
+        if let Some(locator) = &mut locator {
+            let _ = locator.touch();
+        } else {
+            touch_cache(path);
+        }
+        (value, locator)
+    };
+    clean_cached_application_paths(&mut value.snapshot);
+    Some(ReopenedCache { value, locator })
+}
+fn read_reopened_cache(key: &str) -> Option<ReopenedCache> {
+    for (path, partial) in [(cache_file(key)?, false), (checkpoint_file(key)?, true)] {
+        if let Some(reopened) = read_reopened_cache_at(&path, key, partial) {
+            if let Some(directory) = path.parent() {
+                let _ = trim_configured_cache(directory, Some(&path));
+            }
+            return Some(reopened);
+        }
+    }
+    None
+}
+fn bounded_cache_bytes(value: &Cache, limit: u64) -> Option<Vec<u8>> {
+    cache_codec::encode(value, limit, false)
+}
+#[cfg(test)]
 fn cache_bytes(value: &mut Cache, limit: u64) -> Option<Vec<u8>> {
+    cache_bytes_with_projection(value, limit, false)
+}
+fn cache_bytes_with_projection(
+    value: &mut Cache,
+    limit: u64,
+    finalized_projection: bool,
+) -> Option<Vec<u8>> {
+    let limit = limit.min(MAX_CACHE_FILE_BYTES);
+    if !value.snapshot.application_inventory_complete {
+        restore_cached_applications(&mut value.snapshot, &value.index);
+    }
+    if !finalized_projection {
+        value.snapshot.treemap_entries =
+            treemap_projection(&value.snapshot, &value.index, &value.snapshot.entries);
+    }
+    if let Some(data) = cache_codec::encode(value, limit, true) {
+        return Some(data);
+    }
+    // The persisted display projection must never displace usable rows.
+    // A sealed compact v4 header preserves every row at a tight budget.
+    let projection = std::mem::take(&mut value.snapshot.treemap_entries);
     if let Some(data) = bounded_cache_bytes(value, limit) {
         return Some(data);
     }
     // File detail is optional. Under shared publication pressure preserve the
     // directory index first; omitted files remain in reliable residual totals.
     value.file_details = FileDetails::default();
+    value.snapshot.treemap_entries = projection;
+    if let Some(data) = cache_codec::encode(value, limit, true) {
+        return Some(data);
+    }
+    value.snapshot.treemap_entries.clear();
     if let Some(data) = bounded_cache_bytes(value, limit) {
         return Some(data);
     }
@@ -1232,6 +1516,7 @@ fn cache_bytes(value: &mut Cache, limit: u64) -> Option<Vec<u8>> {
     value.snapshot.view_detail_complete = false;
     let mut used = bounded_cache_bytes(value, limit)?.len() as u64;
     let roots: Vec<_> = value.snapshot.roots.iter().map(Path::new).collect();
+    let prefix = cache_codec::root_prefix(&value.snapshot.roots);
     let mut rows: Vec<_> = index
         .into_iter()
         .map(|(path, row)| {
@@ -1246,15 +1531,20 @@ fn cache_bytes(value: &mut Cache, limit: u64) -> Option<Vec<u8>> {
         .collect();
     rows.sort_unstable_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
     for (_, _, path, row) in rows {
-        let bytes = serde_json::to_vec(&compact_index::row(&path, &row))
-            .ok()?
-            .len() as u64;
-        let additional = bytes + u64::from(!value.index.is_empty());
+        let additional = cache_codec::index_row_len(&path, &row, prefix) as u64;
         if additional <= limit.saturating_sub(used) {
             used += additional;
             value.index.insert(path, row);
         }
     }
+    value.snapshot.treemap_entries =
+        treemap_projection(&value.snapshot, &value.index, &value.snapshot.entries);
+    if let Some(data) = cache_codec::encode(value, limit, true) {
+        return Some(data);
+    }
+    // At the hard byte limit, prioritize retained directory rows. Older v4
+    // readers and the reopen compatibility path can rebuild the projection.
+    value.snapshot.treemap_entries.clear();
     bounded_cache_bytes(value, limit)
 }
 struct CacheFile {
@@ -1480,8 +1770,6 @@ fn write_cache(key: &str, run: &Run, partial: bool) -> bool {
         return false;
     }
     let scan_id = snapshot.scan_id.clone();
-    // Display partitions can be reconstructed from this source and its index.
-    snapshot.treemap_entries.clear();
     snapshot.history_save_failed = false;
     if partial {
         snapshot.status = "cancelled".into();
@@ -1556,8 +1844,11 @@ fn write_cache(key: &str, run: &Run, partial: bool) -> bool {
     // comparison baseline readable even if a later write or rename fails.
     let publication_allowance =
         budget.saturating_sub(cache_allocated_bytes(&protected_files) + 128 * 1024) / 2;
-    let Some(data) = cache_bytes(&mut value, publication_allowance.min(MAX_CACHE_FILE_BYTES))
-    else {
+    let Some(data) = cache_bytes_with_projection(
+        &mut value,
+        publication_allowance.min(MAX_CACHE_FILE_BYTES),
+        !partial && run.managed,
+    ) else {
         return false;
     };
     let reservation = (data.len() as u64)
@@ -1590,20 +1881,18 @@ fn write_cache(key: &str, run: &Run, partial: bool) -> bool {
     };
     use std::io::Write;
     let newer_checkpoint_exists = partial
-        && read_cache_bytes(&path)
-            .and_then(|bytes| serde_json::from_slice::<Cache>(&bytes).ok())
-            .is_some_and(|existing| {
-                existing.snapshot.scan_id == scan_id
-                    && (
-                        existing.snapshot.updated_at_ms,
-                        existing.snapshot.scanned_files,
-                        existing.snapshot.scanned_directories,
-                    ) > (
-                        value.snapshot.updated_at_ms,
-                        value.snapshot.scanned_files,
-                        value.snapshot.scanned_directories,
-                    )
-            });
+        && read_locked_cache(&path, key, true, true).is_some_and(|existing| {
+            existing.snapshot.scan_id == scan_id
+                && (
+                    existing.snapshot.updated_at_ms,
+                    existing.snapshot.scanned_files,
+                    existing.snapshot.scanned_directories,
+                ) > (
+                    value.snapshot.updated_at_ms,
+                    value.snapshot.scanned_files,
+                    value.snapshot.scanned_directories,
+                )
+        });
     // Keep the last complete generation before publishing the replacement. The
     // registry lock keeps the writer current, and readers only see whole files.
     let published = !newer_checkpoint_exists
@@ -1650,16 +1939,29 @@ fn archive_previous_cache(key: &str, path: &Path, scan_id: &str, write_id: u64) 
     archived
 }
 
-fn run_from_cache(mut cached: Cache, allow_protected: bool) -> Arc<Run> {
+#[cfg(test)]
+fn run_from_cache(cached: Cache, allow_protected: bool) -> Arc<Run> {
+    run_from_reopened_cache(cached.into(), allow_protected)
+}
+
+fn run_from_reopened_cache(reopened: ReopenedCache, allow_protected: bool) -> Arc<Run> {
+    let ReopenedCache {
+        value: mut cached,
+        locator,
+    } = reopened;
     cached.snapshot.cache_hit = true;
     cached.snapshot.scan_method = "cached".into();
     cached.snapshot.freshness = "cached".into();
     cached.snapshot.cache_age_ms = now_ms().saturating_sub(cached.snapshot.updated_at_ms);
-    if !cached.snapshot.application_inventory_complete {
+    if locator.is_none() && !cached.snapshot.application_inventory_complete {
         restore_cached_applications(&mut cached.snapshot, &cached.index);
     }
-    cached.snapshot.treemap_entries =
-        treemap_projection(&cached.snapshot, &cached.index, &cached.snapshot.entries);
+    if cached.snapshot.status != "complete" {
+        cached.snapshot.treemap_entries.clear();
+    } else if locator.is_none() {
+        cached.snapshot.treemap_entries =
+            treemap_projection(&cached.snapshot, &cached.index, &cached.snapshot.entries);
+    }
     Arc::new(Run {
         allow_protected,
         snapshot: Mutex::new(cached.snapshot),
@@ -1675,7 +1977,11 @@ fn run_from_cache(mut cached: Cache, allow_protected: bool) -> Arc<Run> {
         file_details: Mutex::new(cached.file_details),
         file_details_full: AtomicBool::new(true),
         file_detail_limit_mib: configured_cache_limit(),
-        index: Mutex::new(cached.index),
+        index: Mutex::new(cached.index.into()),
+        lazy_index: locator.map(|locator| LazyResidentIndex {
+            locator,
+            state: Mutex::new(LazyIndexState::Pending),
+        }),
         index_complete: AtomicBool::new(cached.index_complete),
     })
 }
@@ -1862,15 +2168,18 @@ fn start_disk_scan_mode_impl(
                 .get(&key)
                 .filter(|cache| eligible(cache))
                 .cloned()
-                .or_else(|| read_cache(&key).filter(eligible))
-            {
-                if let Some(path) = cache_file(&key) {
-                    touch_cache(&path);
-                    if let Some(directory) = path.parent() {
-                        let _ = trim_configured_cache(directory, Some(&path));
+                .map(|cache| {
+                    if let Some(path) = cache_file(&key) {
+                        touch_cache(&path);
+                        if let Some(directory) = path.parent() {
+                            let _ = trim_configured_cache(directory, Some(&path));
+                        }
                     }
-                }
-                let run = run_from_cache(cached, allow_protected);
+                    ReopenedCache::from(cache)
+                })
+                .or_else(|| read_reopened_cache(&key).filter(|cache| eligible(&cache.value)))
+            {
+                let run = run_from_reopened_cache(cached, allow_protected);
                 let snapshot = run
                     .snapshot
                     .lock()
@@ -1961,7 +2270,8 @@ fn start_disk_scan_mode_impl(
             snapshot: Mutex::new(snapshot.clone()),
             cancelled: AtomicBool::new(false),
             measurement_gap: AtomicBool::new(false),
-            index: Mutex::new(HashMap::new()),
+            index: Mutex::new(DirectoryIndex::new().into()),
+            lazy_index: None,
             file_details: Mutex::new(FileDetails::default()),
             file_details_full: AtomicBool::new(false),
             file_detail_limit_mib: configured_cache_limit(),
@@ -2032,7 +2342,7 @@ fn start_disk_scan_mode_impl(
                         scan_with_incremental(
                             run.clone(),
                             roots,
-                            if focused { 2 } else { WORKERS },
+                            if focused { 2 } else { scan_workers() },
                             &key,
                             force_full,
                         )
@@ -2705,18 +3015,18 @@ fn lookup_cached_disk_scan(
         }
         return Ok(Some(snapshot));
     }
+    let eligible = |cache: &Cache| !reusable_only || reusable_snapshot(&cache.snapshot);
     let Some(cached) = reg
         .cached
         .get(&key)
-        .filter(|cache| !reusable_only || reusable_snapshot(&cache.snapshot))
+        .filter(|cache| eligible(cache))
         .cloned()
-        .or_else(|| {
-            read_cache(&key).filter(|cache| !reusable_only || reusable_snapshot(&cache.snapshot))
-        })
+        .map(ReopenedCache::from)
+        .or_else(|| read_reopened_cache(&key).filter(|cache| eligible(&cache.value)))
     else {
         return Ok(None);
     };
-    let run = run_from_cache(cached, allow_protected);
+    let run = run_from_reopened_cache(cached, allow_protected);
     let snapshot = run
         .snapshot
         .lock()
@@ -2892,16 +3202,22 @@ fn directory_page_from_reader(
     limit: usize,
     reader: &mut DirectoryFrame,
 ) -> Result<DiskDirectoryPage, String> {
-    let mut names = BTreeSet::<PathBuf>::new();
+    let mut names = BTreeSet::<std::ffi::OsString>::new();
     let mut issues = Vec::new();
-    while let Some(child) = reader.next() {
+    let after_name = after.and_then(|after| Path::new(after).file_name());
+    while let Some(child) = reader.reader.next_child() {
         match child {
             Ok(child) => {
-                let child_path = child.path;
-                if after.is_some_and(|cursor| child_path.as_path() <= Path::new(cursor)) {
+                // All candidates have the same parent, so order by the borrowed
+                // component. Don't allocate paths or stat entries outside the page.
+                let name: &std::ffi::OsStr = child.name.as_ref();
+                if after_name.is_some_and(|after| name <= after)
+                    || (names.len() > limit
+                        && names.last().is_some_and(|last| name >= last.as_os_str()))
+                {
                     continue;
                 }
-                names.insert(child_path);
+                names.insert(child.name.into_owned());
                 if names.len() > limit + 1 {
                     names.pop_last();
                 }
@@ -2918,89 +3234,148 @@ fn directory_page_from_reader(
     if has_more {
         names.pop_last();
     }
-    let next_after_path = has_more.then(|| names.last().map(|p| string(p))).flatten();
-    let snapshot = run
-        .snapshot
-        .lock()
-        .map_err(|_| "Disk scan unavailable")?
-        .clone();
-    let index = run
-        .index
-        .lock()
-        .map_err(|_| "Disk scan index unavailable")?;
+    let next_after_path = has_more
+        .then(|| names.last().map(|name| string(&path.join(name))))
+        .flatten();
+    let parent_path = string(path);
+    let slash = if parent_path.ends_with('/') { "" } else { "/" };
+    let home = (!run.allow_protected).then(home).and_then(Result::ok);
+    let rules = ChildRules::new(path, run.allow_protected, home.as_deref());
+    #[cfg(target_os = "macos")]
+    let fd = reader.raw_fd();
+    let inspect = |name: &std::ffi::OsStr| {
+        let excluded = rules.denies(name, || {
+            home.as_deref()
+                .is_none_or(|home| protected_path_with_home(&path.join(name), home))
+        }) || (rules.cloud_boundary
+            && (name == "CloudStorage" || name == "Mobile Documents"));
+        (!excluded).then(|| {
+            #[cfg(target_os = "macos")]
+            {
+                bulk::stat_relative(fd, name)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                reader.child_metadata(name)
+            }
+        })
+    };
+    let names: Vec<_> = names.into_iter().collect();
+    let inspect_names =
+        |names: &[std::ffi::OsString]| names.iter().map(|name| inspect(name)).collect::<Vec<_>>();
+    #[cfg(target_os = "macos")]
+    let metadata = if names.len() >= MAX_DIRECTORY_PAGE / 2 {
+        // Only the fd crosses threads, not the directory cursor. Limit this
+        // to one helper for large pages and collect in lexical order.
+        let (left, right) = names.split_at(names.len() / 2);
+        std::thread::scope(|scope| {
+            match std::thread::Builder::new().spawn_scoped(scope, || inspect_names(right)) {
+                Ok(task) => {
+                    let mut result = inspect_names(left);
+                    result.extend(task.join().expect("listing metadata worker panicked"));
+                    result
+                }
+                Err(_) => inspect_names(&names),
+            }
+        })
+    } else {
+        inspect_names(&names)
+    };
+    #[cfg(not(target_os = "macos"))]
+    let metadata = inspect_names(&names);
     let mut entries = Vec::with_capacity(names.len());
-    for child in names {
+    for (name, metadata) in names.into_iter().zip(metadata) {
+        let is_app = Path::new(&name).extension().is_some_and(|e| e == "app");
+        let name = name
+            .into_string()
+            .unwrap_or_else(|name| name.to_string_lossy().into_owned());
+        let mut child = String::with_capacity(parent_path.len() + slash.len() + name.len());
+        child.push_str(&parent_path);
+        child.push_str(slash);
+        child.push_str(&name);
         let mut item = DiskDirectoryItem {
-            path: string(&child),
-            name: child
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned(),
-            parent_path: string(path),
-            kind: "unknown".into(),
+            path: child,
+            name,
+            parent_path: parent_path.clone(),
+            kind: String::new(),
             allocated_bytes: None,
             logical_bytes: None,
-            measurement: "unknown".into(),
+            measurement: String::new(),
             complete: false,
             hard_link_identity: None,
         };
-        if scope_excluded(run, &child) || excluded(&child) {
-            item.measurement = "excluded".into();
-        } else {
-            match reader.child_metadata(child.file_name().unwrap_or_default()) {
-                Ok(meta) if meta.dataless => {
-                    item.measurement = "excluded".into();
-                }
-                Ok(meta) if meta.symlink => {
-                    item.kind = "symlink".into();
-                    item.measurement = "excluded".into();
-                }
-                Ok(meta) if meta.directory => {
-                    item.kind = if child.extension().is_some_and(|e| e == "app") {
-                        "application"
-                    } else {
-                        "directory"
-                    }
-                    .into();
-                    if let Some(row) = snapshot
-                        .entries
-                        .iter()
-                        .find(|e| e.path == item.path && e.kind != "file")
-                        .filter(|e| e.complete || e.directory_count > 0)
-                        .or_else(|| index.get(&item.path))
-                    {
-                        item.allocated_bytes = Some(row.allocated_bytes);
-                        item.logical_bytes = Some(row.logical_bytes);
-                        item.measurement = "summary".into();
-                        item.complete = row.complete;
-                    }
-                }
-                Ok(meta) => {
-                    item.kind = "file".into();
-                    item.measurement = "file".into();
-                    item.complete = true;
-                    item.allocated_bytes = Some(meta.allocated);
-                    item.logical_bytes = Some(meta.logical);
-                    if meta.links > 1 {
-                        item.hard_link_identity = Some(format!("{}:{}", meta.device, meta.inode));
-                    }
-                }
-                Err(error) => {
-                    if issues.len() < MAX_ISSUES {
-                        issues.push(DiskIssue {
-                            path: item.path.clone(),
-                            kind: "unreadable".into(),
-                            message: error.to_string(),
-                        });
-                    }
-                }
+        let (kind, measurement) = match metadata {
+            None => ("unknown", "excluded"),
+            Some(Ok(meta)) if meta.dataless => ("unknown", "excluded"),
+            Some(Ok(meta)) if meta.symlink => ("symlink", "excluded"),
+            Some(Ok(meta)) if meta.directory => {
+                (if is_app { "application" } else { "directory" }, "unknown")
             }
-        }
+            Some(Ok(meta)) => {
+                item.complete = true;
+                item.allocated_bytes = Some(meta.allocated);
+                item.logical_bytes = Some(meta.logical);
+                if meta.links > 1 {
+                    item.hard_link_identity = Some(format!("{}:{}", meta.device, meta.inode));
+                }
+                ("file", "file")
+            }
+            Some(Err(error)) => {
+                if issues.len() < MAX_ISSUES {
+                    issues.push(DiskIssue {
+                        path: item.path.clone(),
+                        kind: "unreadable".into(),
+                        message: error.to_string(),
+                    });
+                }
+                ("unknown", "unknown")
+            }
+        };
+        item.kind = kind.into();
+        item.measurement = measurement.into();
         entries.push(item);
     }
+    let apply_summary = |item: &mut DiskDirectoryItem, row: &DiskEntry| {
+        item.allocated_bytes = Some(row.allocated_bytes);
+        item.logical_bytes = Some(row.logical_bytes);
+        item.measurement = "summary".into();
+        item.complete = row.complete;
+    };
+    let mut unresolved = Vec::new();
+    let (scan_id, source_updated_at_ms) = {
+        let snapshot = run.snapshot.lock().map_err(|_| "Disk scan unavailable")?;
+        let mut summaries = HashMap::new();
+        for row in snapshot.entries.iter().filter(|row| row.kind != "file") {
+            summaries.entry(row.path.as_str()).or_insert(row);
+        }
+        for item in entries
+            .iter_mut()
+            .filter(|item| matches!(item.kind.as_str(), "directory" | "application"))
+        {
+            if let Some(row) = summaries
+                .get(item.path.as_str())
+                .filter(|row| row.complete || row.directory_count > 0)
+            {
+                apply_summary(item, row);
+            } else {
+                unresolved.push(item);
+            }
+        }
+        (snapshot.scan_id.clone(), snapshot.updated_at_ms)
+    };
+    if !unresolved.is_empty() && ensure_resident_index(run) {
+        let index = run
+            .index
+            .lock()
+            .map_err(|_| "Disk scan index unavailable")?;
+        for item in unresolved {
+            if let Some(row) = index.get(&item.path) {
+                apply_summary(item, row);
+            }
+        }
+    }
     Ok(DiskDirectoryPage {
-        scan_id: snapshot.scan_id, path: string(path), source_updated_at_ms: snapshot.updated_at_ms,
+        scan_id, path: parent_path, source_updated_at_ms,
         listed_at_ms: now_ms(), entries, has_more, next_after_path, issues,
         scope_note: "Current directory names and file metadata only; no recursive scan or content reads. Directory sizes are snapshot summaries and missing sizes are unknown. File bytes are inode sizes before source-scan hard-link attribution; shared hardLinkIdentity values must not be summed twice. Pages reflect the live directory and may change between requests.".into(),
     })
@@ -3043,49 +3418,88 @@ fn validate_inspection_target(run: &Run, path: &Path) -> Result<(), String> {
 
 /// Browse a source snapshot without probing paths or changing the source run.
 pub fn get_disk_scan_view(scan_id: String, path: String) -> Result<DiskScan, String> {
-    let run = registry()
-        .lock()
-        .map_err(|_| "Disk scan registry unavailable")?
-        .runs
-        .get(&scan_id)
-        .cloned()
-        .ok_or("Unknown disk scan ID")?;
-    let result = snapshot_view(&run, &path);
+    let run = source_run(&scan_id)?;
+    let requested = source_directory_path(&run, &path)?;
+    let sqlite_first = lazy_snapshot_must_fall_back(&run, &requested)?;
+    let attempted = if sqlite_first {
+        match sqlite_snapshot_view(&run, &requested) {
+            Some(Ok(view)) => return Ok(view),
+            other => other,
+        }
+    } else {
+        None
+    };
+    let result = resident_snapshot_view(&run, &requested);
     let incomplete = match &result {
         Ok(view) => !view.view_detail_complete,
         Err(error) => error.starts_with("not-indexed:"),
     };
-    if !incomplete {
-        return result;
+    if incomplete {
+        let fallback = if sqlite_first {
+            attempted
+        } else {
+            sqlite_snapshot_view(&run, &requested)
+        };
+        return fallback.unwrap_or(result);
     }
-    let requested = source_directory_path(&run, &path)?;
-    let snapshot = run
-        .snapshot
-        .lock()
-        .map_err(|_| "Disk scan unavailable")?
-        .clone();
-    if snapshot.status != "complete"
-        || snapshot.freshness == "partial"
-        || snapshot.index_policy_version != INDEX_POLICY_VERSION
-    {
-        return result;
-    }
-    let roots: Vec<_> = snapshot.roots.iter().map(PathBuf::from).collect();
-    let key = cache_key(&roots, run.allow_protected);
-    let Some(db) = cache_file(&key).map(|file| file.with_extension("index.sqlite")) else {
-        return result;
+    result
+}
+
+fn lazy_snapshot_must_fall_back(run: &Run, requested: &Path) -> Result<bool, String> {
+    let Some(lazy) = &run.lazy_index else {
+        return Ok(false);
     };
-    let Ok(Some(layer)) = incremental::cached_layer(
+    let path = string(requested);
+    let pending = match lazy.state.try_lock() {
+        Ok(state) => *state == LazyIndexState::Pending,
+        // A resident load is still in flight. A negative proof lets this
+        // request take the SQLite path without waiting for that decode.
+        Err(std::sync::TryLockError::WouldBlock) => true,
+        Err(std::sync::TryLockError::Poisoned(_)) => false,
+    };
+    if !pending || !lazy.locator.proves_absent(&path) {
+        return Ok(false);
+    }
+    let snapshot = run.snapshot.lock().map_err(|_| "Disk scan unavailable")?;
+    // A missing resident row is not enough if the header can supply its own
+    // summary or the normal view would report a recorded policy exclusion.
+    // Leave those paths, including ordinary shallow views, resident-first.
+    Ok(!snapshot
+        .entries
+        .iter()
+        .any(|row| row.kind != "file" && row.path == path)
+        && snapshot_view_exclusion(&snapshot, requested).is_none())
+}
+
+fn sqlite_snapshot_view(run: &Run, requested: &Path) -> Option<Result<DiskScan, String>> {
+    let (roots, generation) = {
+        let snapshot = match run.snapshot.lock() {
+            Ok(snapshot) => snapshot,
+            Err(_) => return Some(Err("Disk scan unavailable".into())),
+        };
+        if snapshot.status != "complete"
+            || snapshot.freshness == "partial"
+            || snapshot.index_policy_version != INDEX_POLICY_VERSION
+        {
+            return None;
+        }
+        (
+            snapshot.roots.iter().map(PathBuf::from).collect::<Vec<_>>(),
+            snapshot.scan_id.clone(),
+        )
+    };
+    let key = cache_key(&roots, run.allow_protected);
+    let db = cache_file(&key)?.with_extension("index.sqlite");
+    let layer = incremental::cached_layer(
         &db,
         &format!("{INDEX_POLICY_VERSION}\n{key}"),
         &roots,
         run.allow_protected,
         configured_cache_limit() * MIB / 2,
-        &snapshot.scan_id,
-        &requested,
-    ) else {
-        return result;
-    };
+        &generation,
+        requested,
+    )
+    .ok()??;
     let complete = layer.detail_complete;
     let mut rows: DirectoryIndex = layer
         .entries
@@ -3094,29 +3508,36 @@ pub fn get_disk_scan_view(scan_id: String, path: String) -> Result<DiskScan, Str
         .map(|row| (row.path.clone(), row))
         .collect();
     rows.insert(layer.summary.path.clone(), layer.summary);
-    let mut view = snapshot_view_rows(snapshot, &requested, &rows, false)?;
-    view.view_detail_complete &= complete;
-    view.cache_hit = true;
-    view.cache_age_ms = now_ms().saturating_sub(view.updated_at_ms);
-    Ok(view)
+    Some((|| {
+        let snapshot = run.snapshot.lock().map_err(|_| "Disk scan unavailable")?;
+        let mut view = snapshot_view_rows(&snapshot, requested, &rows.into(), false)?;
+        view.view_detail_complete &= complete;
+        view.cache_hit = true;
+        view.cache_age_ms = now_ms().saturating_sub(view.updated_at_ms);
+        Ok(view)
+    })())
 }
+
 fn snapshot_view(run: &Run, requested: &str) -> Result<DiskScan, String> {
     let path = source_directory_path(run, requested)?;
-    let snapshot = run
-        .snapshot
-        .lock()
-        .map_err(|_| "Disk scan unavailable")?
-        .clone();
+    resident_snapshot_view(run, &path)
+}
+
+fn resident_snapshot_view(run: &Run, path: &Path) -> Result<DiskScan, String> {
+    let indexed = ensure_resident_index(run);
+    let snapshot = run.snapshot.lock().map_err(|_| "Disk scan unavailable")?;
     let index = run
         .index
         .lock()
         .map_err(|_| "Disk scan index unavailable")?;
-    snapshot_view_rows(
-        snapshot,
-        &path,
+    let mut view = snapshot_view_rows(
+        &snapshot,
+        path,
         &index,
         run.cancelled.load(Ordering::Relaxed),
-    )
+    )?;
+    view.view_detail_complete &= indexed;
+    Ok(view)
 }
 /// Select display detail from a single measurement, never from live metadata.
 /// Missing ancestors reject a candidate instead of implying a different parent.
@@ -3237,38 +3658,55 @@ fn treemap_projection(
         index.values().chain(samples.iter()),
     )
 }
-fn snapshot_view_rows(
-    mut snapshot: DiskScan,
+
+fn snapshot_view_exclusion<'a>(source: &'a DiskScan, path: &Path) -> Option<&'a DiskIssue> {
+    source.issues.iter().find(|issue| {
+        !issue.path.is_empty()
+            && path.starts_with(&issue.path)
+            && matches!(
+                issue.kind.as_str(),
+                "permission-excluded" | "cloud-excluded" | "mount-excluded" | "unreadable"
+            )
+    })
+}
+
+fn snapshot_view_rows<'a>(
+    source: &'a DiskScan,
     path: &Path,
-    index: &DirectoryIndex,
+    index: &'a ResidentDirectoryIndex,
     cancelled: bool,
 ) -> Result<DiskScan, String> {
     let path_string = string(path);
     // During traversal a source-root index row has only its own inode. Live shallow
     // rows carry newer cumulative totals and also cover jobs still being scanned.
-    let mut directory_rows: HashMap<String, DiskEntry> = snapshot
+    let mut directory_rows: HashMap<&str, &DiskEntry> = source
         .entries
         .iter()
         .filter(|e| e.kind != "file" && (e.path == path_string || e.parent_path == path_string))
-        .map(|e| (e.path.clone(), e.clone()))
+        .map(|e| (e.path.as_str(), e))
         .collect();
-    for row in index
-        .values()
-        .filter(|e| e.path == path_string || e.parent_path == path_string)
-    {
-        if !snapshot.roots.contains(&row.path) || !directory_rows.contains_key(&row.path) {
-            directory_rows.insert(row.path.clone(), row.clone());
+    let mut add_directory = |row: &'a DiskEntry| {
+        if !source.roots.contains(&row.path) || !directory_rows.contains_key(row.path.as_str()) {
+            directory_rows.insert(&row.path, row);
         }
+    };
+    // Legacy object-form caches can carry a map key distinct from the row's
+    // displayed path. Preserve their original value-based lookup semantics.
+    let canonical_keys = index.adjacency().noncanonical_keys == 0;
+    if canonical_keys {
+        index
+            .get(&path_string)
+            .into_iter()
+            .chain(index.children(&path_string))
+            .for_each(&mut add_directory);
+    } else {
+        index
+            .values()
+            .filter(|row| row.path == path_string || row.parent_path == path_string)
+            .for_each(&mut add_directory);
     }
-    let Some(summary) = directory_rows.get(&path_string).cloned() else {
-        if let Some(issue) = snapshot.issues.iter().find(|issue| {
-            !issue.path.is_empty()
-                && path.starts_with(&issue.path)
-                && matches!(
-                    issue.kind.as_str(),
-                    "permission-excluded" | "cloud-excluded" | "mount-excluded" | "unreadable"
-                )
-        }) {
+    let Some(&summary) = directory_rows.get(path_string.as_str()) else {
+        if let Some(issue) = snapshot_view_exclusion(source, path) {
             let kind = if issue.kind == "permission-excluded" {
                 "permission-required"
             } else {
@@ -3286,32 +3724,24 @@ fn snapshot_view_rows(
         .filter(|row| row.parent_path == path_string)
         .fold(1u64, |sum, child| sum.saturating_add(child.directory_count));
     let indexed_finished =
-        !snapshot.roots.iter().any(|root| root == &path_string) && index.contains_key(&path_string);
-    let scope_finished = snapshot.status == "complete"
-        || (snapshot.status == "running" && indexed_finished && !cancelled);
-    snapshot.view_detail_complete =
-        scope_finished && summary.directory_count == represented_directories;
-    let mut entries: Vec<_> = directory_rows.into_values().collect();
-    let source_samples = snapshot
-        .entries
-        .iter()
-        .filter(|row| row.kind == "file")
-        .cloned()
-        .collect::<Vec<_>>();
-    let child_paths: HashSet<_> = entries
-        .iter()
+        !source.roots.iter().any(|root| root == &path_string) && index.contains_key(&path_string);
+    let scope_finished = source.status == "complete"
+        || (source.status == "running" && indexed_finished && !cancelled);
+    let child_paths: HashSet<_> = directory_rows
+        .values()
         .filter(|row| row.parent_path == path_string)
         .map(|row| row.path.as_str())
         .collect();
-    let mut grandchildren = index
-        .values()
-        .filter(|row| child_paths.contains(row.parent_path.as_str()))
+    let mut grandchildren = child_paths
+        .into_iter()
+        .flat_map(|parent| index.children(parent))
         .collect::<Vec<_>>();
     grandchildren.sort_unstable_by(|a, b| {
         b.allocated_bytes
             .cmp(&a.allocated_bytes)
             .then(a.path.cmp(&b.path))
     });
+    let mut entries: Vec<_> = directory_rows.into_values().cloned().collect();
     entries.extend(
         grandchildren
             .into_iter()
@@ -3320,36 +3750,112 @@ fn snapshot_view_rows(
     );
     // These are the source snapshot's bounded largest-file samples, never a full file list.
     entries.extend(
-        snapshot
+        source
             .entries
             .iter()
             .filter(|e| e.kind == "file" && e.parent_path == path_string)
             .cloned(),
     );
     entries.sort_by_key(|e| std::cmp::Reverse(e.allocated_bytes));
-    snapshot
-        .source_roots
-        .get_or_insert_with(|| snapshot.roots.clone());
-    snapshot.roots = vec![path_string.clone()];
-    snapshot.view_path = Some(path_string);
-    snapshot.allocated_bytes = summary.allocated_bytes;
-    snapshot.logical_bytes = summary.logical_bytes;
-    snapshot.scanned_files = summary.file_count;
-    snapshot.scanned_directories = summary.directory_count;
-    snapshot.coverage_complete =
-        summary.complete && matches!(snapshot.status.as_str(), "running" | "complete");
-    snapshot.entries = entries;
-    snapshot.treemap_entries = treemap_projection(&snapshot, index, &source_samples);
-    snapshot
-        .issues
-        .retain(|i| Path::new(&i.path).starts_with(path));
-    if snapshot.cache_hit {
-        snapshot.cache_age_ms = now_ms().saturating_sub(snapshot.updated_at_ms);
+    let roots = vec![path_string.clone()];
+    let treemap_entries = if source.status == "complete" {
+        let samples = source.entries.iter().filter(|row| row.kind == "file");
+        if canonical_keys {
+            let candidates = local_treemap_directories(index, &path_string, &entries);
+            treemap_extra_rows(&roots, &entries, candidates.into_iter().chain(samples))
+        } else {
+            treemap_extra_rows(&roots, &entries, index.values().chain(samples))
+        }
+    } else {
+        vec![]
+    };
+    // Construct the selected view without cloning either source row vector.
+    Ok(DiskScan {
+        scan_id: source.scan_id.clone(),
+        status: source.status.clone(),
+        roots,
+        started_at_ms: source.started_at_ms,
+        updated_at_ms: source.updated_at_ms,
+        elapsed_ms: if source.status == "running" {
+            now_ms().saturating_sub(source.started_at_ms)
+        } else {
+            source.elapsed_ms
+        },
+        scanned_files: summary.file_count,
+        scanned_directories: summary.directory_count,
+        allocated_bytes: summary.allocated_bytes,
+        logical_bytes: summary.logical_bytes,
+        current_path: source.current_path.clone(),
+        entries,
+        treemap_entries,
+        applications: source.applications.clone(),
+        application_copies_truncated: source.application_copies_truncated,
+        application_inventory_complete: source.application_inventory_complete,
+        issues: source
+            .issues
+            .iter()
+            .filter(|i| Path::new(&i.path).starts_with(path))
+            .cloned()
+            .collect(),
+        issue_count: source.issue_count,
+        cache_hit: source.cache_hit,
+        cache_age_ms: if source.cache_hit {
+            now_ms().saturating_sub(source.updated_at_ms)
+        } else {
+            source.cache_age_ms
+        },
+        coverage_complete: summary.complete
+            && matches!(source.status.as_str(), "running" | "complete"),
+        scope_note: source.scope_note.clone(),
+        source_roots: Some(
+            source
+                .source_roots
+                .as_ref()
+                .unwrap_or(&source.roots)
+                .clone(),
+        ),
+        view_path: Some(path_string),
+        view_detail_complete: scope_finished && summary.directory_count == represented_directories,
+        index_policy_version: source.index_policy_version,
+        source_scan_id: source.source_scan_id.clone(),
+        scan_method: source.scan_method.clone(),
+        freshness: source.freshness.clone(),
+        history_save_failed: source.history_save_failed,
+        fallback_reason: source.fallback_reason.clone(),
+    })
+}
+
+fn local_treemap_directories<'a>(
+    index: &'a ResidentDirectoryIndex,
+    root: &'a str,
+    base: &'a [DiskEntry],
+) -> Vec<&'a DiskEntry> {
+    let mut candidates = Vec::new();
+    let mut base_children: HashMap<&str, Vec<&str>> = HashMap::new();
+    // Live shallow rows can supply an ancestor that was clipped from the index.
+    for row in base.iter().filter(|row| row.kind != "file") {
+        base_children
+            .entry(&row.parent_path)
+            .or_default()
+            .push(&row.path);
     }
-    if snapshot.status == "running" {
-        snapshot.elapsed_ms = now_ms().saturating_sub(snapshot.started_at_ms);
+    let mut parents = HashSet::from([root]);
+    for depth in 1..=3 {
+        let mut next = HashSet::new();
+        for parent in parents {
+            for child in index.children(parent) {
+                candidates.push(child);
+                if depth < 3 {
+                    next.insert(child.path.as_str());
+                }
+            }
+            if depth < 3 {
+                next.extend(base_children.get(parent).into_iter().flatten().copied());
+            }
+        }
+        parents = next;
     }
-    Ok(snapshot)
+    candidates
 }
 pub fn cancel_disk_scan(scan_id: String) -> Result<DiskScan, String> {
     let run = registry()
@@ -3407,27 +3913,29 @@ fn placeholder(meta: &fs::Metadata) -> bool {
         false
     }
 }
-fn internal_cache_path(path: &Path) -> bool {
+fn internal_cache_paths() -> &'static [PathBuf] {
     static CACHE_PATHS: OnceLock<Vec<PathBuf>> = OnceLock::new();
-    CACHE_PATHS
-        .get_or_init(|| {
-            let Some(cache) = cache_directory() else {
-                return Vec::new();
-            };
-            let mut paths = vec![cache.clone()];
-            #[cfg(target_os = "macos")]
-            if let Ok(relative) = cache.strip_prefix("/") {
-                let physical = Path::new("/System/Volumes/Data").join(relative);
-                if fs::symlink_metadata(&cache)
-                    .ok()
-                    .zip(fs::symlink_metadata(&physical).ok())
-                    .is_some_and(|(a, b)| a.dev() == b.dev() && a.ino() == b.ino())
-                {
-                    paths.push(physical);
-                }
+    CACHE_PATHS.get_or_init(|| {
+        let Some(cache) = cache_directory() else {
+            return Vec::new();
+        };
+        let mut paths = vec![cache.clone()];
+        #[cfg(target_os = "macos")]
+        if let Ok(relative) = cache.strip_prefix("/") {
+            let physical = Path::new("/System/Volumes/Data").join(relative);
+            if fs::symlink_metadata(&cache)
+                .ok()
+                .zip(fs::symlink_metadata(&physical).ok())
+                .is_some_and(|(a, b)| a.dev() == b.dev() && a.ino() == b.ino())
+            {
+                paths.push(physical);
             }
-            paths
-        })
+        }
+        paths
+    })
+}
+fn internal_cache_path(path: &Path) -> bool {
+    internal_cache_paths()
         .iter()
         .any(|cache| path.starts_with(cache))
 }
@@ -3447,6 +3955,7 @@ fn excluded(path: &Path) -> bool {
 
 // Descendants are visited only after their parent passed `excluded`. Checking
 // the new boundary avoids rescanning every ancestor for every leaf in deep trees.
+#[cfg(test)]
 fn excluded_child(path: &Path) -> bool {
     path.parent()
         .and_then(Path::file_name)
@@ -3489,6 +3998,7 @@ struct Progress {
     row_bytes: usize,
     shallow_limited: bool,
     largest: Vec<DiskEntry>,
+    largest_floor: Option<u64>,
     issues: Vec<DiskIssue>,
     issue_count: u64,
     current: PathBuf,
@@ -3572,8 +4082,11 @@ fn flush(run: &Run, p: &mut Progress) {
         let include_files = !p.largest.is_empty() && {
             let mut files = s.entries.iter().rev().take_while(|e| e.kind == "file");
             let smallest = files.next();
-            smallest.is_none_or(|e| p.largest[0].allocated_bytes > e.allocated_bytes)
-                || files.count() + 1 < MAX_LARGE_FILES
+            let full = files.count() + usize::from(smallest.is_some()) >= MAX_LARGE_FILES;
+            if full {
+                p.largest_floor = smallest.map(|row| row.allocated_bytes);
+            }
+            !full || smallest.is_none_or(|e| p.largest[0].allocated_bytes > e.allocated_bytes)
         };
         if !include_files {
             p.largest.clear();
@@ -3631,6 +4144,9 @@ fn flush(run: &Run, p: &mut Progress) {
             .collect();
         file_rows.sort_by_key(|e| std::cmp::Reverse(e.allocated_bytes));
         file_rows.truncate(MAX_LARGE_FILES);
+        if file_rows.len() == MAX_LARGE_FILES {
+            p.largest_floor = file_rows.last().map(|row| row.allocated_bytes);
+        }
         s.entries.retain(|e| e.kind != "file");
         s.entries.extend(file_rows);
     }
@@ -3638,9 +4154,8 @@ fn flush(run: &Run, p: &mut Progress) {
     p.dirs = 0;
     p.bytes = 0;
     p.logical = 0;
-    // Keep cumulative per-job issue count so completed parent rows remain visibly partial.
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct InventoryMeta {
     directory: bool,
     symlink: bool,
@@ -3653,11 +4168,22 @@ struct InventoryMeta {
     mount: bool,
 }
 impl InventoryMeta {
+    #[cfg(any(test, not(target_os = "macos")))]
     fn read(path: &Path) -> std::io::Result<Self> {
+        Self::read_with_budget(path, None)
+    }
+    fn read_with_budget(path: &Path, budget: Option<&Arc<ScanBudget>>) -> std::io::Result<Self> {
         #[cfg(target_os = "macos")]
         if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
-            return DirectoryFrame::open_layer(parent, None)?.child_metadata(name);
+            return DirectoryFrame::open_with_slot(
+                parent,
+                false,
+                None,
+                budget.map(ScanBudget::reserved_slot),
+            )?
+            .child_metadata(name);
         }
+        let _ = budget;
         let m = fs::symlink_metadata(path)?;
         Ok(Self::from_metadata(&m))
     }
@@ -3684,21 +4210,44 @@ impl InventoryMeta {
         }
     }
 }
+#[cfg(all(test, target_os = "macos"))]
 struct InventoryNode {
     path: PathBuf,
     metadata: Option<InventoryMeta>,
     error: Option<String>,
 }
-// A queued job pins only its root directory. Readers themselves never cross
+struct InventoryChild<'a> {
+    name: std::borrow::Cow<'a, std::ffi::OsStr>,
+    metadata: Option<InventoryMeta>,
+    error: Option<std::io::Error>,
+}
+#[cfg(all(test, target_os = "macos"))]
+impl InventoryChild<'_> {
+    fn owned(self, parent: &Path) -> InventoryNode {
+        InventoryNode {
+            path: parent.join(self.name),
+            metadata: self.metadata,
+            error: self.error.map(|error| error.to_string()),
+        }
+    }
+}
+// A queued job pins only its containing directory. Readers never cross
 // threads, and each worker opens an independent cursor relative to this anchor.
 #[cfg(target_os = "macos")]
 #[derive(Clone)]
-struct DescriptorAnchor(Arc<fs::File>);
+struct DescriptorAnchor(Arc<PinnedDirectory>);
+#[cfg(target_os = "macos")]
+struct PinnedDirectory {
+    file: fs::File,
+    _slot: Option<OpenSlot>,
+}
 struct ScanJob {
     root_index: usize,
     path: PathBuf,
     metadata: InventoryMeta,
     root_device: u64,
+    depth: usize,
+    split_parent: Option<Arc<SplitParent>>,
     #[cfg(target_os = "macos")]
     parent: DescriptorAnchor,
 }
@@ -3706,6 +4255,7 @@ struct DirectoryFrame {
     path: PathBuf,
     reader: DirectoryReader,
     inventory: Option<incremental::Layer>,
+    slot: Option<OpenSlot>,
 }
 enum DirectoryReader {
     #[cfg(not(target_os = "macos"))]
@@ -3745,6 +4295,7 @@ impl DirectoryFrame {
             ))
         }
     }
+    #[cfg(all(test, target_os = "macos"))]
     fn node_metadata(&self, child: &InventoryNode) -> std::io::Result<InventoryMeta> {
         if let Some(error) = &child.error {
             return Err(std::io::Error::other(error.clone()));
@@ -3752,24 +4303,27 @@ impl DirectoryFrame {
         if let Some(meta) = &child.metadata {
             return Ok(meta.clone());
         }
-        #[cfg(target_os = "macos")]
-        {
-            self.child_metadata(child.path.file_name().unwrap_or_default())
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            InventoryMeta::read(&child.path)
-        }
+        self.child_metadata(child.path.file_name().unwrap_or_default())
     }
 
     #[cfg(test)]
     fn open(path: &Path, native: bool) -> std::io::Result<Self> {
         Self::open_on_device(path, native, None)
     }
+    #[cfg(any(test, target_os = "macos"))]
     fn open_on_device(path: &Path, native: bool, device: Option<u64>) -> std::io::Result<Self> {
+        Self::open_with_slot(path, native, device, None)
+    }
+    fn open_with_slot(
+        path: &Path,
+        native: bool,
+        device: Option<u64>,
+        slot: Option<OpenSlot>,
+    ) -> std::io::Result<Self> {
         #[cfg(target_os = "macos")]
         {
-            Self::from_file(path, native, bulk::open_directory(path, device)?)
+            let file = bulk::open_directory(path, device)?;
+            Self::from_file(path, native, file, slot)
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -3778,15 +4332,22 @@ impl DirectoryFrame {
                 path: path.to_path_buf(),
                 reader: DirectoryReader::Standard(fs::read_dir(path)?),
                 inventory: None,
+                slot,
             })
         }
     }
-    fn open_verified(path: &Path, native: bool, expected: &InventoryMeta) -> std::io::Result<Self> {
+    fn open_verified(
+        path: &Path,
+        native: bool,
+        expected: &InventoryMeta,
+        budget: Option<&Arc<ScanBudget>>,
+    ) -> std::io::Result<Self> {
+        let slot = budget.map(ScanBudget::reserved_slot);
         #[cfg(target_os = "macos")]
         {
             let file = bulk::open_directory(path, Some(expected.device))?;
             bulk::verify_identity(&file, expected)?;
-            Self::from_file(path, native, file)
+            Self::from_file(path, native, file, slot)
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -3799,11 +4360,16 @@ impl DirectoryFrame {
                     "Directory identity changed before traversal",
                 ));
             }
-            Self::open_on_device(path, native, Some(expected.device))
+            Self::open_with_slot(path, native, Some(expected.device), slot)
         }
     }
     #[cfg(target_os = "macos")]
-    fn from_file(path: &Path, native: bool, file: fs::File) -> std::io::Result<Self> {
+    fn from_file(
+        path: &Path,
+        native: bool,
+        file: fs::File,
+        slot: Option<OpenSlot>,
+    ) -> std::io::Result<Self> {
         let file = if native {
             match bulk::BulkDirectory::from_file(file) {
                 Ok(reader) => {
@@ -3811,6 +4377,7 @@ impl DirectoryFrame {
                         path: path.to_path_buf(),
                         reader: DirectoryReader::Bulk(reader),
                         inventory: None,
+                        slot,
                     })
                 }
                 Err((error, file)) if error.kind() == std::io::ErrorKind::Unsupported => file,
@@ -3823,6 +4390,7 @@ impl DirectoryFrame {
             path: path.to_path_buf(),
             reader: DirectoryReader::Portable(bulk::PortableDirectory::from_file(file)?),
             inventory: None,
+            slot,
         })
     }
     #[cfg(target_os = "macos")]
@@ -3833,11 +4401,14 @@ impl DirectoryFrame {
         }
     }
     #[cfg(target_os = "macos")]
-    fn anchor(&self) -> std::io::Result<DescriptorAnchor> {
+    fn anchor(&self, slot: Option<OpenSlot>) -> std::io::Result<DescriptorAnchor> {
         use std::os::fd::BorrowedFd;
         // Clone the opened descriptor once per root, never its raw DIR pointer.
         let owned = unsafe { BorrowedFd::borrow_raw(self.raw_fd()) }.try_clone_to_owned()?;
-        Ok(DescriptorAnchor(Arc::new(fs::File::from(owned))))
+        Ok(DescriptorAnchor(Arc::new(PinnedDirectory {
+            file: fs::File::from(owned),
+            _slot: slot,
+        })))
     }
     fn open_child(
         &self,
@@ -3845,6 +4416,7 @@ impl DirectoryFrame {
         native: bool,
         expected: &InventoryMeta,
     ) -> std::io::Result<Self> {
+        let slot = self.slot.as_ref().map(|slot| slot.budget().reserved_slot());
         #[cfg(target_os = "macos")]
         {
             Self::from_file(
@@ -3855,14 +4427,20 @@ impl DirectoryFrame {
                     path.file_name().unwrap_or_default(),
                     expected,
                 )?,
+                slot,
             )
         }
         #[cfg(not(target_os = "macos"))]
         {
-            Self::open_on_device(path, native, Some(expected.device))
+            Self::open_with_slot(path, native, Some(expected.device), slot)
         }
     }
-    fn open_job(job: &ScanJob, native: bool) -> std::io::Result<Self> {
+    fn open_job(
+        job: &ScanJob,
+        native: bool,
+        budget: Option<&Arc<ScanBudget>>,
+    ) -> std::io::Result<Self> {
+        let slot = budget.map(ScanBudget::reserved_slot);
         #[cfg(target_os = "macos")]
         {
             use std::os::fd::AsRawFd;
@@ -3870,31 +4448,47 @@ impl DirectoryFrame {
                 &job.path,
                 native,
                 bulk::open_relative(
-                    job.parent.0.as_raw_fd(),
+                    job.parent.0.file.as_raw_fd(),
                     job.path.file_name().unwrap_or_default(),
                     &job.metadata,
                 )?,
+                slot,
             )
         }
         #[cfg(not(target_os = "macos"))]
         {
-            Self::open_on_device(&job.path, native, Some(job.metadata.device))
+            Self::open_with_slot(&job.path, native, Some(job.metadata.device), slot)
         }
     }
+    #[cfg(all(test, target_os = "macos"))]
     fn next(&mut self) -> Option<std::io::Result<InventoryNode>> {
         match &mut self.reader {
+            DirectoryReader::Bulk(reader) => reader.next(&self.path),
+            DirectoryReader::Portable(reader) => reader.next(&self.path),
+        }
+    }
+}
+impl DirectoryReader {
+    fn next_child(&mut self) -> Option<std::io::Result<InventoryChild<'_>>> {
+        match self {
             #[cfg(not(target_os = "macos"))]
             DirectoryReader::Standard(children) => children.next().map(|r| {
-                r.map(|e| InventoryNode {
-                    path: e.path(),
+                r.map(|entry| InventoryChild {
+                    name: std::borrow::Cow::Owned(entry.file_name()),
                     metadata: None,
                     error: None,
                 })
             }),
             #[cfg(target_os = "macos")]
-            DirectoryReader::Bulk(reader) => reader.next(&self.path),
+            DirectoryReader::Portable(reader) => reader.next_name().map(|result| {
+                result.map(|name| InventoryChild {
+                    name: std::borrow::Cow::Borrowed(name),
+                    metadata: None,
+                    error: None,
+                })
+            }),
             #[cfg(target_os = "macos")]
-            DirectoryReader::Portable(reader) => reader.next(&self.path),
+            DirectoryReader::Bulk(reader) => reader.next_child(),
         }
     }
 }
@@ -3903,7 +4497,9 @@ impl DirectoryFrame {
 /// conditional on returned masks; parse every offset/bound rather than casting structs.
 #[cfg(target_os = "macos")]
 mod bulk {
-    use super::{InventoryMeta, InventoryNode, BULK_BUFFER_BYTES};
+    #[cfg(test)]
+    use super::InventoryNode;
+    use super::{InventoryChild, InventoryMeta, BULK_BUFFER_BYTES};
     use std::{
         ffi::OsStr,
         fs::File,
@@ -3923,8 +4519,9 @@ mod bulk {
     enum Operation {
         OpenDirectory,
         OpenRelative,
-        MetadataOpen,
         Metadata,
+        RelativeStat,
+        ListStat,
         FdOpenDirectory,
         ReadDirectory,
         BulkRead,
@@ -4045,26 +4642,68 @@ mod bulk {
         }
         Ok(())
     }
-    fn metadata_at(fd: i32, name: &OsStr) -> io::Result<InventoryMeta> {
-        use std::os::fd::FromRawFd;
+    pub(super) fn metadata_at(fd: i32, name: &OsStr) -> io::Result<InventoryMeta> {
+        stat_at(fd, name, Operation::RelativeStat)
+    }
+
+    pub(super) fn stat_relative(fd: i32, name: &OsStr) -> io::Result<InventoryMeta> {
+        stat_at(fd, name, Operation::ListStat)
+    }
+
+    fn stat_at(fd: i32, name: &OsStr, operation: Operation) -> io::Result<InventoryMeta> {
         let name = name.as_bytes();
-        if name.is_empty() || name == b"." || name == b".." || name.contains(&b'/') {
+        if name.is_empty()
+            || name == b"."
+            || name == b".."
+            || name.contains(&b'/')
+            || name.contains(&0)
+        {
             return Err(invalid());
         }
-        let name = std::ffi::CString::new(name).map_err(|_| invalid())?;
-        let child = retry_interrupted(Operation::MetadataOpen, || {
-            let child = unsafe { openat(fd, name.as_ptr(), 0x00008000 | 0x00200000 | 0x01000000) };
-            if child < 0 {
-                Err(io::Error::last_os_error())
+        let mut buffer = [std::mem::MaybeUninit::<u8>::uninit(); 1025];
+        let fallback;
+        let name = if name.len() < buffer.len() {
+            let ptr = buffer.as_mut_ptr().cast::<u8>();
+            // Only the component and its terminating NUL are handed to the
+            // kernel. The rest of the stack buffer remains uninitialized.
+            unsafe {
+                std::ptr::copy_nonoverlapping(name.as_ptr(), ptr, name.len());
+                ptr.add(name.len()).write(0);
+            }
+            ptr.cast()
+        } else {
+            fallback = std::ffi::CString::new(name).map_err(|_| invalid())?;
+            fallback.as_ptr()
+        };
+        let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+        retry_interrupted(operation, || {
+            // `fd` anchors the admitted parent. Observe the named inode
+            // without opening it or following a final symlink.
+            if unsafe { libc::fstatat(fd, name, stat.as_mut_ptr(), libc::AT_SYMLINK_NOFOLLOW) } == 0
+            {
+                Ok(())
             } else {
-                Ok(child)
+                Err(io::Error::last_os_error())
             }
         })?;
-        let file = unsafe { File::from_raw_fd(child) };
-        Ok(InventoryMeta::from_metadata(&retry_interrupted(
-            Operation::Metadata,
-            || file.metadata(),
-        )?))
+        let stat = unsafe { stat.assume_init() };
+        Ok(inventory_from_stat(&stat))
+    }
+
+    fn inventory_from_stat(stat: &libc::stat) -> InventoryMeta {
+        let kind = stat.st_mode & libc::S_IFMT;
+        let directory = kind == libc::S_IFDIR;
+        InventoryMeta {
+            directory,
+            symlink: kind == libc::S_IFLNK,
+            allocated: (stat.st_blocks as u64).saturating_mul(512),
+            logical: if directory { 0 } else { stat.st_size as u64 },
+            device: stat.st_dev as u64,
+            inode: stat.st_ino,
+            links: u64::from(stat.st_nlink),
+            dataless: stat.st_flags & 0x40000000 != 0,
+            mount: false,
+        }
     }
     // Descriptor-backed fallback for filesystems without getattrlistbulk support.
     // Never reopen through read_dir(path), which would undo O_NOFOLLOW rejection.
@@ -4099,12 +4738,22 @@ mod bulk {
             unsafe { dirfd(self.directory) }
         }
         /// Metadata stays relative to the directory we actually opened, even
-        /// if any ancestor is renamed or replaced after enumeration. O_EVTONLY
-        /// opens no data stream; O_SYMLINK inspects a symlink inode itself.
+        /// if an ancestor is replaced after enumeration. fstatat neither
+        /// follows the final symlink nor needs another descriptor.
         pub fn child_metadata(&self, name: &OsStr) -> io::Result<InventoryMeta> {
             metadata_at(unsafe { dirfd(self.directory) }, name)
         }
+        #[cfg(test)]
         pub fn next(&mut self, parent: &Path) -> Option<io::Result<InventoryNode>> {
+            self.next_name().map(|result| {
+                result.map(|name| InventoryNode {
+                    path: parent.join(name),
+                    metadata: None,
+                    error: None,
+                })
+            })
+        }
+        pub fn next_name(&mut self) -> Option<io::Result<&OsStr>> {
             if self.ended {
                 return None;
             }
@@ -4150,11 +4799,7 @@ mod bulk {
                 if name.contains(&b'/') || name.contains(&0) {
                     return Some(Err(invalid()));
                 }
-                return Some(Ok(InventoryNode {
-                    path: parent.join(OsStr::from_bytes(name)),
-                    metadata: None,
-                    error: None,
-                }));
+                return Some(Ok(OsStr::from_bytes(name)));
             }
         }
     }
@@ -4168,9 +4813,36 @@ mod bulk {
     const COMMON: u32 = 0x80000000 | 0x20000000 | 0x02000000 | 0x00040000 | 0x8 | 0x2 | 0x1;
     const DIR: u32 = 0x4 | 0x8;
     const FILE: u32 = 0x1 | 0x4 | 0x200;
+    thread_local! {
+        static BUFFERS: std::cell::RefCell<Vec<Vec<u64>>> = const {
+            std::cell::RefCell::new(Vec::new())
+        };
+    }
+    struct BulkBuffer(Vec<u64>);
+    impl BulkBuffer {
+        fn checkout() -> Self {
+            Self(BUFFERS.with(|pool| {
+                pool.borrow_mut()
+                    .pop()
+                    .unwrap_or_else(|| vec![0; BULK_BUFFER_BYTES / 8])
+            }))
+        }
+    }
+    impl Drop for BulkBuffer {
+        fn drop(&mut self) {
+            if self.0.len() == BULK_BUFFER_BYTES / 8 {
+                let _ = BUFFERS.try_with(|pool| {
+                    let mut pool = pool.borrow_mut();
+                    if pool.len() < super::MAX_DIRECTORY_HANDLES {
+                        pool.push(std::mem::take(&mut self.0));
+                    }
+                });
+            }
+        }
+    }
     pub(super) struct BulkDirectory {
         file: File,
-        buffer: Vec<u64>,
+        buffer: BulkBuffer,
         offset: usize,
         remaining: usize,
         ended: bool,
@@ -4189,7 +4861,7 @@ mod bulk {
         pub fn from_file(file: File) -> Result<Self, (io::Error, File)> {
             let mut this = Self {
                 file,
-                buffer: vec![0; BULK_BUFFER_BYTES / 8],
+                buffer: BulkBuffer::checkout(),
                 offset: 0,
                 remaining: 0,
                 ended: false,
@@ -4206,7 +4878,10 @@ mod bulk {
         }
         fn bytes(&self) -> &[u8] {
             unsafe {
-                std::slice::from_raw_parts(self.buffer.as_ptr().cast::<u8>(), self.buffer.len() * 8)
+                std::slice::from_raw_parts(
+                    self.buffer.0.as_ptr().cast::<u8>(),
+                    self.buffer.0.len() * 8,
+                )
             }
         }
         fn fill(&mut self) -> io::Result<()> {
@@ -4224,8 +4899,8 @@ mod bulk {
                     getattrlistbulk(
                         self.file.as_raw_fd(),
                         &mut attributes,
-                        self.buffer.as_mut_ptr().cast(),
-                        self.buffer.len() * 8,
+                        self.buffer.0.as_mut_ptr().cast(),
+                        self.buffer.0.len() * 8,
                         0,
                     )
                 };
@@ -4240,7 +4915,12 @@ mod bulk {
             self.ended = count == 0;
             Ok(())
         }
+        #[cfg(test)]
         pub fn next(&mut self, parent: &Path) -> Option<io::Result<InventoryNode>> {
+            self.next_child()
+                .map(|result| result.map(|child| child.owned(parent)))
+        }
+        pub fn next_child(&mut self) -> Option<io::Result<InventoryChild<'_>>> {
             if self.remaining == 0 {
                 if self.ended {
                     return None;
@@ -4263,11 +4943,12 @@ mod bulk {
                     "Invalid Darwin directory batch record",
                 )));
             }
-            let result = parse_with_metadata(&available[..length], parent, |name| {
-                metadata_at(self.file.as_raw_fd(), name)
-            });
+            let offset = self.offset;
             self.offset += length;
             self.remaining -= 1;
+            let result = parse_child(&self.bytes()[offset..offset + length], |name| {
+                metadata_at(self.file.as_raw_fd(), name)
+            });
             Some(result)
         }
     }
@@ -4305,15 +4986,13 @@ mod bulk {
     }
     #[cfg(test)]
     fn parse(record: &[u8], parent: &Path) -> io::Result<InventoryNode> {
-        parse_with_metadata(record, parent, |_| {
-            Err(io::Error::from_raw_os_error(libc::EINTR))
-        })
+        parse_child(record, |_| Err(io::Error::from_raw_os_error(libc::EINTR)))
+            .map(|child| child.owned(parent))
     }
-    fn parse_with_metadata(
+    fn parse_child(
         record: &[u8],
-        parent: &Path,
         recover: impl FnOnce(&OsStr) -> io::Result<InventoryMeta>,
-    ) -> io::Result<InventoryNode> {
+    ) -> io::Result<InventoryChild<'_>> {
         let common = read_u32(record, 4).ok_or_else(invalid)?;
         let directory = read_u32(record, 12).ok_or_else(invalid)?;
         let file = read_u32(record, 16).ok_or_else(invalid)?;
@@ -4342,26 +5021,26 @@ mod bulk {
         {
             return Err(invalid());
         }
-        let path = parent.join(OsStr::from_bytes(name));
+        let name = std::borrow::Cow::Borrowed(OsStr::from_bytes(name));
         if error != 0 {
             if error as i32 == libc::EINTR {
-                return Ok(match recover(OsStr::from_bytes(name)) {
-                    Ok(metadata) => InventoryNode {
-                        path,
+                return Ok(match recover(&name) {
+                    Ok(metadata) => InventoryChild {
+                        name,
                         metadata: Some(metadata),
                         error: None,
                     },
-                    Err(error) => InventoryNode {
-                        path,
+                    Err(error) => InventoryChild {
+                        name,
                         metadata: None,
-                        error: Some(error.to_string()),
+                        error: Some(error),
                     },
                 });
             }
-            return Ok(InventoryNode {
-                path,
+            return Ok(InventoryChild {
+                name,
                 metadata: None,
-                error: Some(io::Error::from_raw_os_error(error as i32).to_string()),
+                error: Some(io::Error::from_raw_os_error(error as i32)),
             });
         }
         let device = take32(record, &mut cursor, common & 2 != 0).map(|v| v as u64);
@@ -4392,8 +5071,8 @@ mod bulk {
                 mount: directory && mount? & 3 != 0,
             })
         })();
-        Ok(InventoryNode {
-            path,
+        Ok(InventoryChild {
+            name,
             metadata,
             error: None,
         })
@@ -4488,7 +5167,7 @@ mod bulk {
                 // buffer size, to exercise failures after an earlier success.
                 BulkDirectory {
                     file: open_directory(&self.0, None).unwrap(),
-                    buffer: vec![0; 64],
+                    buffer: BulkBuffer(vec![0; 64]),
                     offset: 0,
                     remaining: 0,
                     ended: false,
@@ -4512,10 +5191,12 @@ mod bulk {
             record
         }
         fn set_record(reader: &mut BulkDirectory, record: &[u8]) {
-            reader.buffer = record
-                .chunks_exact(8)
-                .map(|bytes| u64::from_ne_bytes(bytes.try_into().unwrap()))
-                .collect();
+            reader.buffer = BulkBuffer(
+                record
+                    .chunks_exact(8)
+                    .map(|bytes| u64::from_ne_bytes(bytes.try_into().unwrap()))
+                    .collect(),
+            );
             reader.offset = 0;
             reader.remaining = 1;
         }
@@ -4525,6 +5206,196 @@ mod bulk {
                 found.push(node.unwrap().path);
             }
             found
+        }
+        #[test]
+        fn live_page_stats_only_returned_names_and_retries_eintr() {
+            let fixture = Fixture::new();
+            let path = fixture.0.join("page-fixture");
+            fs::create_dir(&path).unwrap();
+            for i in 0..64 {
+                fs::write(path.join(format!("row-{i:03}")), [i as u8; 31]).unwrap();
+            }
+            let run = super::super::tests::fixture_run(&path);
+            let _fault = faults::inject([(Operation::ListStat, libc::EINTR)]);
+            let after = super::super::string(&path.join("row-030"));
+            let page =
+                super::super::directory_page(&run, &super::super::string(&path), Some(&after), 3)
+                    .unwrap();
+            assert_eq!(
+                page.entries
+                    .iter()
+                    .map(|item| item.name.as_str())
+                    .collect::<Vec<_>>(),
+                ["row-031", "row-032", "row-033"]
+            );
+            assert!(page
+                .entries
+                .iter()
+                .all(|item| item.logical_bytes == Some(31)));
+            assert_eq!(
+                page.next_after_path,
+                Some(super::super::string(&path.join("row-033")))
+            );
+            assert!(page.has_more && page.issues.is_empty());
+            assert_eq!(faults::calls(Operation::ListStat), 4);
+            assert_eq!(faults::calls(Operation::RelativeStat), 0);
+            assert_eq!(faults::calls(Operation::BulkRead), 0);
+        }
+
+        #[test]
+        fn relative_stat_preserves_allocated_metadata_and_lexical_exclusions_precede_it() {
+            let fixture = Fixture::new();
+            let path = fixture.0.join("Library");
+            fs::create_dir_all(path.join("CloudStorage")).unwrap();
+            fs::write(path.join("actual"), [3; 32]).unwrap();
+            fs::hard_link(path.join("actual"), path.join("hardlink")).unwrap();
+            std::os::unix::fs::symlink(path.join("actual"), path.join("link")).unwrap();
+            let fd = open_directory(&path, None).unwrap();
+            for name in ["CloudStorage", "actual", "hardlink", "link"] {
+                let name = OsStr::new(name);
+                assert_eq!(
+                    stat_relative(fd.as_raw_fd(), name).unwrap(),
+                    event_open_metadata(fd.as_raw_fd(), name).unwrap(),
+                );
+            }
+            let run = super::super::tests::fixture_run(&path);
+            let _fault = faults::inject([]);
+            let page =
+                super::super::directory_page(&run, &super::super::string(&path), None, 10).unwrap();
+            assert_eq!(page.entries[0].name, "CloudStorage");
+            assert_eq!(page.entries[0].measurement, "excluded");
+            assert_eq!(
+                page.entries[1].hard_link_identity,
+                page.entries[2].hard_link_identity
+            );
+            assert!(page.entries[1].hard_link_identity.is_some());
+            assert_eq!(page.entries[3].kind, "symlink");
+            assert_eq!(faults::calls(Operation::ListStat), 3);
+        }
+
+        // Independent oracle for the retired openat + fstat path. Never used
+        // by the portable scanner or the live listing.
+        fn event_open_metadata(fd: i32, name: &OsStr) -> io::Result<InventoryMeta> {
+            let name = std::ffi::CString::new(name.as_bytes())?;
+            let child = unsafe {
+                openat(
+                    fd,
+                    name.as_ptr(),
+                    libc::O_EVTONLY | libc::O_SYMLINK | libc::O_CLOEXEC,
+                )
+            };
+            if child < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let file = unsafe { File::from_raw_fd(child) };
+            Ok(InventoryMeta::from_metadata(&file.metadata()?))
+        }
+
+        #[test]
+        fn one_stat_matches_event_open_and_bulk_with_nofollow_and_dataless() {
+            use std::os::unix::fs::symlink;
+
+            let fixture = Fixture::new();
+            let root = &fixture.0;
+            fs::create_dir_all(root.join("dir/nested")).unwrap();
+            fs::write(root.join("file"), [0x42; 8192]).unwrap();
+            fs::hard_link(root.join("file"), root.join("alias")).unwrap();
+            symlink("dir", root.join("dir-symlink")).unwrap();
+            symlink("does-not-exist", root.join("dangling")).unwrap();
+
+            let directory = open_directory(root, None).unwrap();
+            let fd = directory.as_raw_fd();
+            let mut bulk = BulkDirectory::open(root, None).unwrap();
+            let mut measured = 0;
+            while let Some(node) = bulk.next(root) {
+                let node = node.unwrap();
+                let name = node.path.file_name().unwrap();
+                let stat = metadata_at(fd, name).unwrap();
+                assert_eq!(stat, event_open_metadata(fd, name).unwrap(), "{name:?}");
+                let mut native = node
+                    .metadata
+                    .unwrap_or_else(|| bulk.child_metadata(name).unwrap());
+                if native.directory {
+                    // The bulk API does not request directory link counts.
+                    native.links = stat.links;
+                }
+                assert_eq!(stat, native, "{name:?}");
+                measured += 1;
+            }
+            assert_eq!(measured, 5);
+            assert!(metadata_at(fd, OsStr::new("dangling")).unwrap().symlink);
+
+            // SF_DATALESS cannot be set on an owned test file. Test conversion
+            // using a real struct stat with only this flag changed in memory.
+            let mut raw = std::mem::MaybeUninit::<libc::stat>::uninit();
+            assert_eq!(unsafe { libc::fstat(fd, raw.as_mut_ptr()) }, 0);
+            let mut raw = unsafe { raw.assume_init() };
+            raw.st_flags = 0x4000_0000;
+            assert!(inventory_from_stat(&raw).dataless);
+            raw.st_flags = 0x2000_0000;
+            assert!(!inventory_from_stat(&raw).dataless);
+        }
+
+        #[test]
+        fn relative_stat_rejects_non_components_and_surfaces_eacces() {
+            let fixture = Fixture::new();
+            let directory = open_directory(&fixture.0, None).unwrap();
+            let _fault = faults::inject([(Operation::RelativeStat, libc::EACCES)]);
+            let fd = directory.as_raw_fd();
+            for name in ["", ".", "..", "a/b", "a\0b"] {
+                assert_eq!(
+                    metadata_at(fd, OsStr::new(name)).unwrap_err().kind(),
+                    io::ErrorKind::InvalidData
+                );
+            }
+            assert_eq!(faults::calls(Operation::RelativeStat), 0);
+            assert_eq!(
+                metadata_at(fd, OsStr::new("child"))
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(libc::EACCES)
+            );
+            assert_eq!(faults::calls(Operation::RelativeStat), 1);
+            assert_eq!(faults::calls(Operation::Metadata), 0);
+        }
+
+        #[test]
+        fn basic_walk_only_stats_admitted_entries() {
+            use super::super::{home, scan_job, tests::fixture_run, HardlinkOwners};
+            use std::sync::{Arc, Mutex};
+
+            let nonce = Fixture::new();
+            let fixture = Fixture(home().unwrap().join(nonce.0.file_name().unwrap()));
+            let root = &fixture.0;
+            let protected = root.join("Family.photoslibrary");
+            fs::create_dir_all(&protected).unwrap();
+            fs::write(protected.join("not-measured"), b"private").unwrap();
+            fs::write(root.join("public"), b"public").unwrap();
+            let mut run = fixture_run(root);
+            Arc::get_mut(&mut run).unwrap().allow_protected = false;
+            let _fault = faults::inject([]);
+            scan_job(&run, root, root, &Mutex::new(HardlinkOwners::new()), true);
+            let snapshot = run.snapshot.lock().unwrap();
+            assert_eq!(snapshot.scanned_files, 1);
+            assert!(snapshot.issues.iter().any(|issue| {
+                issue.kind == "permission-excluded" && Path::new(&issue.path) == protected
+            }));
+            assert_eq!(faults::calls(Operation::BulkRead), 0);
+            assert_eq!(
+                faults::calls(Operation::RelativeStat),
+                3,
+                "root device, root identity, and public file only"
+            );
+        }
+        #[test]
+        fn bulk_batch_recycles_the_same_initialized_storage() {
+            let mut buffer = BulkBuffer::checkout();
+            let pointer = buffer.0.as_ptr();
+            buffer.0[0] = 0x0123_4567_89ab_cdef;
+            drop(buffer);
+            let reused = BulkBuffer::checkout();
+            assert_eq!(reused.0.as_ptr(), pointer);
+            assert_eq!(reused.0[0], 0x0123_4567_89ab_cdef);
         }
         #[test]
         fn bulk_cursor_retries_initial_and_later_batches_without_replay() {
@@ -4649,8 +5520,7 @@ mod bulk {
                 (Operation::Metadata, libc::EINTR),
                 (Operation::OpenRelative, libc::EINTR),
                 (Operation::Metadata, libc::EINTR),
-                (Operation::MetadataOpen, libc::EINTR),
-                (Operation::Metadata, libc::EINTR),
+                (Operation::RelativeStat, libc::EINTR),
             ]);
             let parent = open_directory(&fixture.0, Some(expected.device)).unwrap();
             let opened = open_relative(parent.as_raw_fd(), OsStr::new("child"), &expected).unwrap();
@@ -4659,8 +5529,8 @@ mod bulk {
             assert_eq!(actual.inode, expected.inode);
             assert_eq!(faults::calls(Operation::OpenDirectory), 2);
             assert_eq!(faults::calls(Operation::OpenRelative), 2);
-            assert_eq!(faults::calls(Operation::MetadataOpen), 2);
-            assert_eq!(faults::calls(Operation::Metadata), 6);
+            assert_eq!(faults::calls(Operation::RelativeStat), 2);
+            assert_eq!(faults::calls(Operation::Metadata), 4);
             assert!(open_relative(parent.as_raw_fd(), OsStr::new("link"), &expected).is_err());
             assert!(open_directory(&fixture.0.join("link"), None).is_err());
             assert!(
@@ -4682,7 +5552,7 @@ mod bulk {
             let expected = fs::symlink_metadata(original.join("child")).unwrap();
             let mut reader = BulkDirectory {
                 file: open_directory(&original, None).unwrap(),
-                buffer: Vec::new(),
+                buffer: BulkBuffer(Vec::new()),
                 offset: 0,
                 remaining: 0,
                 ended: false,
@@ -4695,10 +5565,7 @@ mod bulk {
             )
             .unwrap();
             set_record(&mut reader, &error_record(b"child", libc::EINTR));
-            let _fault = faults::inject([
-                (Operation::MetadataOpen, libc::EINTR),
-                (Operation::Metadata, libc::EINTR),
-            ]);
+            let _fault = faults::inject([(Operation::RelativeStat, libc::EINTR)]);
             let node = reader.next(&original).unwrap().unwrap();
             let metadata = node.metadata.unwrap();
             assert!(node.error.is_none());
@@ -4711,7 +5578,8 @@ mod bulk {
                 reader.remaining, 0,
                 "the error record is consumed exactly once"
             );
-            assert_eq!(faults::calls(Operation::MetadataOpen), 2);
+            assert_eq!(faults::calls(Operation::RelativeStat), 2);
+            assert_eq!(faults::calls(Operation::Metadata), 0);
         }
         #[test]
         fn per_entry_recovery_keeps_real_failures_and_sustained_eintr_visible() {
@@ -4727,7 +5595,7 @@ mod bulk {
                     io::Error::from_raw_os_error(error).to_string()
                 );
                 assert_eq!(
-                    faults::calls(Operation::MetadataOpen),
+                    faults::calls(Operation::RelativeStat),
                     0,
                     "real entry errors are not retried"
                 );
@@ -4735,7 +5603,7 @@ mod bulk {
             fs::write(fixture.0.join("child"), b"data").unwrap();
             set_record(&mut reader, &error_record(b"child", libc::EINTR));
             let _fault = faults::inject(std::iter::repeat_n(
-                (Operation::MetadataOpen, libc::EINTR),
+                (Operation::RelativeStat, libc::EINTR),
                 INTERRUPTED_RETRIES + 1,
             ));
             let node = reader.next(&fixture.0).unwrap().unwrap();
@@ -4745,7 +5613,7 @@ mod bulk {
                 io::Error::from_raw_os_error(libc::EINTR).to_string()
             );
             assert_eq!(
-                faults::calls(Operation::MetadataOpen),
+                faults::calls(Operation::RelativeStat),
                 INTERRUPTED_RETRIES + 1
             );
             drop(_fault);
@@ -4792,28 +5660,6 @@ mod bulk {
     }
 }
 
-// Open children only after their cloud/mount checks. Keep <=64 directory handles per worker.
-enum TraversalItem {
-    Node(InventoryNode),
-    Closed(PathBuf, Option<incremental::Layer>),
-}
-fn next_path(
-    pending: &mut Option<InventoryNode>,
-    stack: &mut Vec<DirectoryFrame>,
-) -> Option<Result<TraversalItem, (PathBuf, String)>> {
-    if let Some(node) = pending.take() {
-        return Some(Ok(TraversalItem::Node(node)));
-    }
-    let frame = stack.last_mut()?;
-    match frame.next() {
-        Some(Ok(child)) => Some(Ok(TraversalItem::Node(child))),
-        Some(Err(error)) => Some(Err((frame.path.clone(), error.to_string()))),
-        None => {
-            let frame = stack.pop()?;
-            Some(Ok(TraversalItem::Closed(frame.path, frame.inventory)))
-        }
-    }
-}
 fn primary_application(path: &Path) -> bool {
     path.extension().is_some_and(|e| e == "app")
         && !path
@@ -4843,14 +5689,13 @@ impl From<&DiskEntry> for DiskApplication {
     }
 }
 fn shallow_directory(path: &Path, root: &Path, root_is_home: bool) -> bool {
-    let depth = path
-        .strip_prefix(root)
-        .map(|p| p.components().count())
-        .unwrap_or(0);
+    path != root && (near_root_directory(path, root, root_is_home) || primary_application(path))
+}
+fn near_root_directory(path: &Path, root: &Path, root_is_home: bool) -> bool {
+    let relative = path.strip_prefix(root).ok();
+    let depth = relative.map_or(0, |p| p.components().count());
     let limit = if root_is_home {
-        if path
-            .strip_prefix(root)
-            .ok()
+        if relative
             .and_then(|path| path.components().next())
             .is_some_and(|part| part.as_os_str() == "Library")
         {
@@ -4863,36 +5708,7 @@ fn shallow_directory(path: &Path, root: &Path, root_is_home: bool) -> bool {
     } else {
         2
     };
-    path != root && (depth <= limit || primary_application(path))
-}
-// A directory is folded once when its traversal frame closes. Only the <=64 open
-// frames need direct counters; retaining a directory index is an independent budget.
-fn fold_directory(
-    path: &Path,
-    root: &Path,
-    active: &mut HashMap<PathBuf, DiskEntry>,
-    retained: &mut HashSet<PathBuf>,
-    p: &mut Progress,
-) {
-    let Some(row) = active.remove(path) else {
-        return;
-    };
-    if let Some(parent) = path.parent().and_then(|parent| active.get_mut(parent)) {
-        parent.allocated_bytes += row.allocated_bytes;
-        parent.logical_bytes += row.logical_bytes;
-        parent.file_count += row.file_count;
-        parent.directory_count += row.directory_count;
-        parent.complete &= row.complete;
-    }
-    if row.kind == "application" && primary_application(path) {
-        p.app_candidates.push(DiskApplication::from(&row));
-    }
-    if shallow_directory(path, root, p.root_is_home) {
-        retain_shallow(p, path, row.clone());
-    }
-    if retained.remove(path) {
-        p.completed.insert(row.path.clone(), row);
-    }
+    depth <= limit
 }
 fn mark_index_limited(run: &Run) {
     if !run.index_limited.swap(true, Ordering::Relaxed) {
@@ -4907,15 +5723,492 @@ fn coverage_issues(run: &Run, scan: &DiskScan) -> bool {
         > u64::from(run.index_limited.load(Ordering::Relaxed))
             + u64::from(run.shallow_limited.load(Ordering::Relaxed))
 }
-#[cfg(test)]
-fn scan_job(run: &Run, job: &Path, root: &Path, seen: &Mutex<HardlinkOwners>, native: bool) {
-    scan_subtree(run, job, root, seen, native);
+#[derive(Clone, Copy)]
+struct Totals {
+    allocated: u64,
+    logical: u64,
+    files: u64,
+    directories: u64,
+    complete: bool,
+}
+impl Default for Totals {
+    fn default() -> Self {
+        Self {
+            allocated: 0,
+            logical: 0,
+            files: 0,
+            directories: 0,
+            complete: true,
+        }
+    }
+}
+impl Totals {
+    fn directory_entry(self, path: &Path) -> DiskEntry {
+        let mut row = new_entry(path, true);
+        row.allocated_bytes = self.allocated;
+        row.logical_bytes = self.logical;
+        row.file_count = self.files;
+        row.directory_count = self.directories;
+        row.complete = self.complete;
+        row
+    }
+    fn add_to_row(self, row: &mut DiskEntry) {
+        row.allocated_bytes += self.allocated;
+        row.logical_bytes += self.logical;
+        row.file_count += self.files;
+        row.directory_count += self.directories;
+        row.complete &= self.complete;
+    }
+    fn merge(&mut self, other: Self) {
+        self.allocated += other.allocated;
+        self.logical += other.logical;
+        self.files += other.files;
+        self.directories += other.directories;
+        self.complete &= other.complete;
+    }
+}
+struct ClosedDirectory {
+    path: PathBuf,
+    totals: Totals,
+    retained: bool,
+}
+// Created only for a frame with a shared descendant. A frame can release its
+// descriptor immediately on EOF. Whoever supplies its last child finishes the
+// row and propagates its exact inclusive total, with no worker waiting on one.
+struct SplitParent {
+    parent: Option<Arc<Self>>,
+    state: Mutex<SplitState>,
+}
+#[derive(Default)]
+struct SplitState {
+    pending: usize,
+    totals: Totals,
+    closed: Option<ClosedDirectory>,
+}
+impl SplitParent {
+    fn new(parent: Option<Arc<Self>>) -> Self {
+        Self {
+            parent,
+            state: Mutex::new(SplitState::default()),
+        }
+    }
+    fn reserve(&self) {
+        self.state.lock().unwrap().pending += 1;
+    }
+    fn close(&self, mut directory: ClosedDirectory) -> Option<ClosedDirectory> {
+        let mut state = self.state.lock().unwrap();
+        if state.pending == 0 {
+            directory.totals.merge(state.totals);
+            Some(directory)
+        } else {
+            state.closed = Some(directory);
+            None
+        }
+    }
+    fn complete_child(&self, totals: Totals) -> Option<ClosedDirectory> {
+        let mut state = self.state.lock().unwrap();
+        state.totals.merge(totals);
+        state.pending -= 1;
+        if state.pending == 0 {
+            if let Some(mut directory) = state.closed.take() {
+                directory.totals.merge(state.totals);
+                return Some(directory);
+            }
+        }
+        None
+    }
+}
+struct ActiveDirectory {
+    reader: DirectoryFrame,
+    rules: ChildRules,
+    totals: Totals,
+    retained: bool,
+    split: Option<Arc<SplitParent>>,
+    #[cfg(target_os = "macos")]
+    anchor: Option<DescriptorAnchor>,
+}
+fn emit_directory(directory: ClosedDirectory, p: &mut Progress) -> Totals {
+    let ClosedDirectory {
+        path,
+        totals,
+        retained,
+    } = directory;
+    let primary_app = primary_application(&path);
+    let shallow =
+        path != p.root && (primary_app || near_root_directory(&path, &p.root, p.root_is_home));
+    // Even an unindexed directory contributes its exact totals to its ancestors.
+    if !retained && !shallow && !primary_app {
+        return totals;
+    }
+    let row = totals.directory_entry(&path);
+    if primary_app {
+        p.app_candidates.push(DiskApplication::from(&row));
+    }
+    if retained {
+        if shallow {
+            retain_shallow(p, &path, row.clone());
+        }
+        p.completed.insert(row.path.clone(), row);
+    } else if shallow {
+        retain_shallow(p, &path, row);
+    }
+    totals
+}
+fn propagate_split(mut parent: Option<Arc<SplitParent>>, mut totals: Totals, p: &mut Progress) {
+    while let Some(split) = parent {
+        let Some(ready) = split.complete_child(totals) else {
+            break;
+        };
+        totals = emit_directory(ready, p);
+        parent = split.parent.clone();
+    }
+}
+fn attach_split(
+    stack: &mut [ActiveDirectory],
+    mut parent: Option<Arc<SplitParent>>,
+) -> Arc<SplitParent> {
+    for (index, active) in stack.iter_mut().enumerate() {
+        if active.split.is_none() {
+            // At the job root the enqueue already reserved the incoming edge.
+            // Each locally opened ancestor below it needs a new edge exactly once.
+            if index != 0 {
+                if let Some(parent) = &parent {
+                    parent.reserve();
+                }
+            }
+            active.split = Some(Arc::new(SplitParent::new(parent)));
+        }
+        parent = active.split.clone();
+    }
+    parent.expect("a share always has an open parent")
+}
+
+struct ScanWorker {
+    recorder: Option<incremental::Recorder>,
+    layers: Vec<incremental::Layer>,
+    scratch: PathBuf,
+    home: Option<PathBuf>,
+    largest_floor: Option<u64>,
+}
+impl ScanWorker {
+    fn new(run: &Run) -> Self {
+        Self {
+            recorder: run
+                .recorder
+                .lock()
+                .ok()
+                .and_then(|recorder| recorder.clone()),
+            layers: Vec::new(),
+            scratch: PathBuf::new(),
+            home: home().ok(),
+            largest_floor: None,
+        }
+    }
+    fn layer(&self, path: &Path, meta: &InventoryMeta) -> Option<incremental::Layer> {
+        self.recorder
+            .as_ref()
+            .map(|recorder| recorder.layer(path, meta))
+    }
+    fn close_layer(&mut self, layer: Option<incremental::Layer>) {
+        if let Some(layer) = layer {
+            self.layers.push(layer);
+            if self.layers.len() >= INVENTORY_BATCH {
+                self.flush_layers();
+            }
+        }
+    }
+    fn flush_layers(&mut self) {
+        if let Some(recorder) = &self.recorder {
+            if !self.layers.is_empty() {
+                recorder.merge_batch(&mut self.layers);
+            }
+        }
+    }
+    fn progress(&self, root: &Path) -> Progress {
+        Progress {
+            root: root.to_path_buf(),
+            current: root.to_path_buf(),
+            root_is_home: self.home.as_deref() == Some(root),
+            user_applications: self.home.as_deref().map(|path| path.join("Applications")),
+            largest_floor: self.largest_floor,
+            ..Progress::default()
+        }
+    }
+    fn publish(&mut self, run: &Run, p: &mut Progress) {
+        flush(run, p);
+        p.issue_count = 0;
+        self.largest_floor = p.largest_floor;
+    }
+}
+fn scan_issue(
+    run: &Run,
+    recorder: Option<&incremental::Recorder>,
+    p: &mut Progress,
+    path: &Path,
+    kind: &str,
+    message: &str,
+) {
+    record_exclusion_with(run, recorder, path, kind, message);
+    p.issue_count += 1;
+    if p.issues.len() < MAX_ISSUES {
+        p.issues.push(DiskIssue {
+            path: string(path),
+            kind: kind.into(),
+            message: message.into(),
+        });
+    }
+}
+const CLOUD_MESSAGE: &str =
+    "Skipped cloud storage or a dataless placeholder to avoid downloading content";
+const MOUNT_MESSAGE: &str = "Skipped a different filesystem";
+fn different_device(meta: &InventoryMeta, device: u64) -> bool {
+    cfg!(unix) && meta.directory && (meta.mount || (device != 0 && meta.device != device))
+}
+// An admitted parent is already outside the excluded zones. For ASCII child
+// names, only the boundary implied by the parent's components can change that
+// decision. Non-ASCII names use the exact original Unicode policy.
+struct ChildRules {
+    cloud_boundary: bool,
+    cache_name: Option<&'static std::ffi::OsStr>,
+    privacy: Option<ChildPrivacy>,
+}
+struct ChildPrivacy {
+    at_root: bool,
+    at_home: bool,
+    // At /Users, when it isn't itself the home prefix, only this user can pass.
+    only_user: Option<String>,
+    forbid_all: bool,
+}
+impl ChildRules {
+    fn new(path: &Path, full: bool, home: Option<&Path>) -> Self {
+        let privacy = (!full).then(|| {
+            let parts = parts_for_home(path);
+            let home_parts = home.map(parts_for_home).unwrap_or_default();
+            let user_boundary = parts == ["users"] && !parts.starts_with(&home_parts);
+            let only_user = match home_parts.as_slice() {
+                [users, user] if user_boundary && users == "users" => Some(user.clone()),
+                _ => None,
+            };
+            ChildPrivacy {
+                at_root: parts.is_empty(),
+                at_home: parts == home_parts,
+                forbid_all: home.is_none() || (user_boundary && only_user.is_none()),
+                only_user,
+            }
+        });
+        Self {
+            cloud_boundary: path.file_name().is_some_and(|part| part == "Library"),
+            cache_name: internal_cache_paths().iter().find_map(|cache| {
+                (cache.parent() == Some(path))
+                    .then(|| cache.file_name())
+                    .flatten()
+            }),
+            privacy,
+        }
+    }
+    fn denies(&self, name: &std::ffi::OsStr, full_path: impl FnOnce() -> bool) -> bool {
+        let Some(privacy) = &self.privacy else {
+            return false;
+        };
+        if privacy.forbid_all {
+            return true;
+        }
+        let name = name.as_encoded_bytes();
+        if !name.is_ascii() {
+            return full_path();
+        }
+        let matches = |value: &str| name.eq_ignore_ascii_case(value.as_bytes());
+        let suffix = |value: &[u8]| {
+            name.len() >= value.len()
+                && name[name.len() - value.len()..].eq_ignore_ascii_case(value)
+        };
+        privacy
+            .only_user
+            .as_deref()
+            .is_some_and(|name| !matches(name))
+            || (privacy.at_root && PROTECTED_ROOT_COMPONENTS.iter().any(|name| matches(name)))
+            || (privacy.at_home && PROTECTED_HOME_COMPONENTS.iter().any(|name| matches(name)))
+            || suffix(b".photoslibrary")
+            || suffix(b".photolibrary")
+    }
+}
+struct ChildPath<'a> {
+    parent: &'a Path,
+    name: &'a std::ffi::OsStr,
+    scratch: &'a mut PathBuf,
+    joined: bool,
+}
+impl ChildPath<'_> {
+    fn get(&mut self) -> &Path {
+        if !self.joined {
+            self.scratch.clear();
+            self.scratch.push(self.parent);
+            self.scratch.push(self.name);
+            self.joined = true;
+        }
+        self.scratch
+    }
+}
+enum ChildStep {
+    Skip,
+    Gap,
+    File(Totals),
+    Directory(PathBuf, InventoryMeta),
+}
+fn read_child(
+    run: &Run,
+    worker: &mut ScanWorker,
+    p: &mut Progress,
+    frame: &mut DirectoryFrame,
+    rules: &ChildRules,
+    seen: &Mutex<HardlinkOwners>,
+    root_device: u64,
+    update_current: bool,
+) -> Option<ChildStep> {
+    #[cfg(target_os = "macos")]
+    let fd = frame.raw_fd();
+    let DirectoryFrame {
+        path: parent,
+        reader,
+        inventory,
+        ..
+    } = frame;
+    let child = match reader.next_child()? {
+        Ok(child) => child,
+        Err(error) => {
+            scan_issue(
+                run,
+                worker.recorder.as_ref(),
+                p,
+                parent,
+                "unreadable",
+                &error.to_string(),
+            );
+            return Some(ChildStep::Gap);
+        }
+    };
+    let name = child.name.as_ref();
+    // The parent already passed the cache and cloud checks. Only a newly
+    // entered boundary can exclude this child. No PathBuf is built per leaf.
+    if rules.cache_name == Some(name) {
+        return Some(ChildStep::Skip);
+    }
+    let mut path = ChildPath {
+        parent,
+        name,
+        scratch: &mut worker.scratch,
+        joined: false,
+    };
+    if rules.denies(name, || {
+        worker
+            .home
+            .as_deref()
+            .is_none_or(|home| protected_path_with_home(path.get(), home))
+    }) {
+        scan_issue(
+            run,
+            worker.recorder.as_ref(),
+            p,
+            path.get(),
+            "permission-excluded",
+            PERMISSION_MESSAGE,
+        );
+        return Some(ChildStep::Gap);
+    }
+    let meta = match (child.error, child.metadata) {
+        (Some(error), _) => Err(error),
+        (None, Some(meta)) => Ok(meta),
+        (None, None) => {
+            #[cfg(target_os = "macos")]
+            {
+                bulk::metadata_at(fd, name)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                InventoryMeta::read(path.get())
+            }
+        }
+    };
+    let meta = match meta {
+        Ok(meta) => meta,
+        Err(error) => {
+            scan_issue(
+                run,
+                worker.recorder.as_ref(),
+                p,
+                path.get(),
+                "unreadable",
+                &error.to_string(),
+            );
+            return Some(ChildStep::Gap);
+        }
+    };
+    if meta.dataless
+        || (rules.cloud_boundary && (name == "CloudStorage" || name == "Mobile Documents"))
+    {
+        scan_issue(
+            run,
+            worker.recorder.as_ref(),
+            p,
+            path.get(),
+            "cloud-excluded",
+            CLOUD_MESSAGE,
+        );
+        return Some(ChildStep::Gap);
+    }
+    if different_device(&meta, root_device) {
+        scan_issue(
+            run,
+            worker.recorder.as_ref(),
+            p,
+            path.get(),
+            "mount-excluded",
+            MOUNT_MESSAGE,
+        );
+        return Some(ChildStep::Gap);
+    }
+    if meta.directory {
+        return Some(ChildStep::Directory(path.get().to_path_buf(), meta));
+    }
+    if let Some(layer) = inventory {
+        layer.observe_child(name, &meta);
+    }
+    let (bytes, logical) = if cfg!(unix) && meta.links > 1 {
+        attributed_bytes(&meta, path.get(), seen)
+    } else {
+        (meta.allocated, meta.logical)
+    };
+    if !run.file_details_full.load(Ordering::Relaxed) {
+        record_file_detail(run, p, path.get(), bytes, logical);
+    }
+    if !meta.symlink
+        && (meta.links <= 1 || bytes != 0 || logical != 0)
+        && large_file_candidate(p, bytes)
+    {
+        record_large_file(p, path.get(), bytes, logical);
+    }
+    if update_current {
+        p.current.clear();
+        p.current.push(path.get());
+    }
+    p.files += 1;
+    p.bytes += bytes;
+    p.logical += logical;
+    Some(ChildStep::File(Totals {
+        allocated: bytes,
+        logical,
+        files: 1,
+        ..Totals::default()
+    }))
 }
 
 #[cfg(test)]
-fn scan_subtree(run: &Run, job: &Path, root: &Path, seen: &Mutex<HardlinkOwners>, native: bool) {
-    scan_subtree_inner(run, job, root, seen, native, None);
+fn scan_job(run: &Run, path: &Path, root: &Path, seen: &Mutex<HardlinkOwners>, native: bool) {
+    let mut worker = ScanWorker::new(run);
+    scan_subtree(run, &mut worker, path, root, seen, native, None, None);
+    worker.flush_layers();
 }
+#[cfg(test)]
 fn scan_queued_subtree(
     run: &Run,
     job: &ScanJob,
@@ -4923,290 +6216,346 @@ fn scan_queued_subtree(
     seen: &Mutex<HardlinkOwners>,
     native: bool,
 ) {
-    scan_subtree_inner(run, &job.path, root, seen, native, Some(job));
+    let mut worker = ScanWorker::new(run);
+    scan_subtree(
+        run,
+        &mut worker,
+        &job.path,
+        root,
+        seen,
+        native,
+        Some(job),
+        None,
+    );
+    worker.flush_layers();
 }
-fn scan_subtree_inner(
+fn scan_subtree(
     run: &Run,
-    job: &Path,
+    worker: &mut ScanWorker,
+    job_path: &Path,
     root: &Path,
     seen: &Mutex<HardlinkOwners>,
     native: bool,
-    queued: Option<&ScanJob>,
+    job: Option<&ScanJob>,
+    scheduler: Option<&ScanQueue>,
 ) {
-    if scope_excluded(run, job) || scope_excluded(run, root) {
-        record_exclusion(run, job, "permission-excluded", PERMISSION_MESSAGE);
-        if let Ok(mut s) = run.snapshot.lock() {
-            issue(
-                &mut s,
-                job,
-                "permission-excluded",
-                PERMISSION_MESSAGE.into(),
-            );
-        }
+    let native = native && run.allow_protected;
+    let budget = scheduler.map(|queue| &queue.descriptors);
+    let split_parent = job.and_then(|job| job.split_parent.clone());
+    let mut p = worker.progress(root);
+    let incomplete = Totals {
+        complete: false,
+        ..Totals::default()
+    };
+    let root_device = job.map_or_else(
+        || InventoryMeta::read_with_budget(root, budget).map_or(0, |m| m.device),
+        |job| job.root_device,
+    );
+    let start_depth = job.map_or(1, |job| job.depth);
+    let live = split_parent.is_none() && job_path != root;
+    let mut publish_live = live;
+    let mut last = Instant::now();
+    let mut completed_children = 0;
+    let mut stack = Vec::<ActiveDirectory>::new();
+    let mut next = None;
+    if run.cancelled.load(Ordering::Relaxed) {
+        propagate_split(split_parent, incomplete, &mut p);
+        worker.publish(run, &mut p);
         return;
     }
-    let home = home().ok();
-    let mut p = Progress {
-        root: root.to_path_buf(),
-        root_is_home: home.as_deref() == Some(root),
-        user_applications: home.map(|home| home.join("Applications")),
-        ..Progress::default()
+    if internal_cache_path(job_path) {
+        // Normally rejected before the job is enqueued.
+        propagate_split(split_parent, Totals::default(), &mut p);
+        worker.publish(run, &mut p);
+        return;
+    }
+    let metadata = if scope_excluded(run, job_path) || scope_excluded(run, root) {
+        scan_issue(
+            run,
+            worker.recorder.as_ref(),
+            &mut p,
+            job_path,
+            "permission-excluded",
+            PERMISSION_MESSAGE,
+        );
+        None
+    } else {
+        match job.map_or_else(
+            || InventoryMeta::read_with_budget(job_path, budget),
+            |job| Ok(job.metadata.clone()),
+        ) {
+            Ok(meta) if excluded(job_path) || meta.dataless => {
+                scan_issue(
+                    run,
+                    worker.recorder.as_ref(),
+                    &mut p,
+                    job_path,
+                    "cloud-excluded",
+                    CLOUD_MESSAGE,
+                );
+                None
+            }
+            Ok(meta) if different_device(&meta, root_device) => {
+                scan_issue(
+                    run,
+                    worker.recorder.as_ref(),
+                    &mut p,
+                    job_path,
+                    "mount-excluded",
+                    MOUNT_MESSAGE,
+                );
+                None
+            }
+            Ok(meta) => Some(meta),
+            Err(error) => {
+                scan_issue(
+                    run,
+                    worker.recorder.as_ref(),
+                    &mut p,
+                    job_path,
+                    "unreadable",
+                    &error.to_string(),
+                );
+                None
+            }
+        }
     };
-    let mut direct = HashMap::<PathBuf, DiskEntry>::new();
-    let mut retained = HashSet::new();
-    #[cfg(unix)]
-    let root_device = queued
-        .map(|job| job.root_device)
-        .unwrap_or_else(|| InventoryMeta::read(root).map(|m| m.device).unwrap_or(0));
-    let mut last = Instant::now();
-    let mut pending = Some(InventoryNode {
-        path: job.to_path_buf(),
-        metadata: queued.map(|job| job.metadata.clone()),
-        error: None,
-    });
-    let mut stack = Vec::<DirectoryFrame>::new();
-    let mut completed_children = 0;
-    while let Some(next) = next_path(&mut pending, &mut stack) {
+    if let Some(meta) = metadata {
+        next = Some((job_path.to_path_buf(), meta));
+    } else {
+        propagate_split(split_parent.clone(), incomplete, &mut p);
+    }
+    loop {
         if run.cancelled.load(Ordering::Relaxed) {
+            if next.is_some() && stack.is_empty() {
+                propagate_split(split_parent.clone(), incomplete, &mut p);
+            }
             break;
         }
-        let node = match next {
-            Ok(TraversalItem::Node(node)) => node,
-            Ok(TraversalItem::Closed(path, inventory)) => {
-                merge_inventory(run, inventory);
-                fold_directory(&path, root, &mut direct, &mut retained, &mut p);
-                if path.parent() == Some(job) {
+        if let Some((path, meta)) = next.take() {
+            if !meta.directory {
+                // Only direct test entrypoints can start on a file. There is
+                // no verified containing layer for an independent file job.
+                if let Some(recorder) = &worker.recorder {
+                    recorder.mark_incomplete();
+                }
+                let (bytes, logical) = attributed_bytes(&meta, &path, seen);
+                p.files += 1;
+                p.bytes += bytes;
+                p.logical += logical;
+                record_file_detail(run, &mut p, &path, bytes, logical);
+                if !meta.symlink && (meta.links <= 1 || bytes != 0 || logical != 0) {
+                    record_large_file(&mut p, &path, bytes, logical);
+                }
+                break;
+            }
+            let depth = start_depth + stack.len();
+            if depth <= SHARE_DEPTH && !stack.is_empty() {
+                if let (Some(scheduler), Some(job)) = (scheduler, job) {
+                    let shared = scheduler.try_share(run, || {
+                        #[cfg(target_os = "macos")]
+                        let anchor = {
+                            let parent = stack.last_mut().unwrap();
+                            if parent.anchor.is_none() {
+                                // A split is optional. When all anchor slots
+                                // are busy, continue DFS using this worker's
+                                // guaranteed cursor reservation.
+                                let slot = scheduler.descriptors.try_split_slot()?;
+                                parent.anchor = parent.reader.anchor(Some(slot)).ok();
+                            }
+                            parent.anchor.as_ref()?.clone()
+                        };
+                        let parent = attach_split(&mut stack, split_parent.clone());
+                        parent.reserve();
+                        if publish_live {
+                            if let Some(row) = p.rows.remove(job_path) {
+                                p.row_bytes -= entry_bytes(&row);
+                            }
+                            publish_live = false;
+                        }
+                        Some(ScanJob {
+                            root_index: job.root_index,
+                            root_device,
+                            path: path.clone(),
+                            metadata: meta.clone(),
+                            depth,
+                            split_parent: Some(parent),
+                            #[cfg(target_os = "macos")]
+                            parent: anchor,
+                        })
+                    });
+                    if shared {
+                        continue;
+                    }
+                }
+            }
+            let retained = run
+                .index_budget
+                .lock()
+                .is_ok_and(|mut budget| budget.retain(&path, root, p.root_is_home));
+            if !retained {
+                mark_index_limited(run);
+            }
+            let totals = Totals {
+                allocated: meta.allocated,
+                directories: 1,
+                ..Totals::default()
+            };
+            p.dirs += 1;
+            p.bytes += meta.allocated;
+            if stack.is_empty() && publish_live {
+                let mut live_row = totals.directory_entry(&path);
+                live_row.complete = false;
+                retain_shallow(&mut p, job_path, live_row);
+            } else if publish_live {
+                if let Some(live_row) = p.rows.get_mut(job_path) {
+                    live_row.allocated_bytes += meta.allocated;
+                    live_row.directory_count += 1;
+                }
+            }
+            let opened = if depth > MAX_DIRECTORY_HANDLES {
+                Err(std::io::Error::other(
+                    "Directory nesting exceeds the bounded 64-handle traversal limit",
+                ))
+            } else if let Some(parent) = stack.last() {
+                parent.reader.open_child(&path, native, &meta)
+            } else if let Some(job) = job {
+                DirectoryFrame::open_job(job, native, budget)
+            } else {
+                DirectoryFrame::open_verified(&path, native, &meta, budget)
+            };
+            match opened {
+                Ok(mut reader) => {
+                    reader.inventory = worker.layer(&path, &meta);
+                    stack.push(ActiveDirectory {
+                        reader,
+                        rules: ChildRules::new(&path, run.allow_protected, worker.home.as_deref()),
+                        totals,
+                        retained,
+                        split: None,
+                        #[cfg(target_os = "macos")]
+                        anchor: None,
+                    });
+                }
+                Err(error) => {
+                    scan_issue(
+                        run,
+                        worker.recorder.as_ref(),
+                        &mut p,
+                        &path,
+                        "unreadable",
+                        &error.to_string(),
+                    );
+                    let totals = emit_directory(
+                        ClosedDirectory {
+                            path,
+                            totals: Totals {
+                                complete: false,
+                                ..totals
+                            },
+                            retained,
+                        },
+                        &mut p,
+                    );
+                    if let Some(parent) = stack.last_mut() {
+                        parent.totals.merge(totals);
+                    } else {
+                        propagate_split(split_parent.clone(), totals, &mut p);
+                    }
+                }
+            }
+            continue;
+        }
+        let Some(active) = stack.last_mut() else {
+            break;
+        };
+        let publish_due = last.elapsed() >= Duration::from_millis(PUBLISH_MS as u64);
+        match read_child(
+            run,
+            worker,
+            &mut p,
+            &mut active.reader,
+            &active.rules,
+            seen,
+            root_device,
+            publish_due,
+        ) {
+            Some(ChildStep::Skip) => {}
+            Some(ChildStep::Gap) => active.totals.complete = false,
+            Some(ChildStep::File(totals)) => {
+                active.totals.merge(totals);
+                if publish_live {
+                    if let Some(row) = p.rows.get_mut(job_path) {
+                        totals.add_to_row(row);
+                    }
+                }
+            }
+            Some(ChildStep::Directory(path, meta)) => next = Some((path, meta)),
+            None => {
+                close_directory(worker, &mut stack, split_parent.as_ref(), &mut p, false);
+                if stack.len() == 1 {
                     completed_children += 1;
                     if completed_children == 2
                         || (completed_children <= EARLY_DIRECTORY_ROWS
                             && last.elapsed() >= Duration::from_millis(EARLY_DIRECTORY_MS as u64))
                     {
-                        flush(run, &mut p);
-                        p.issue_count = 0;
+                        worker.publish(run, &mut p);
                         last = Instant::now();
+                        continue;
                     }
                 }
-                continue;
-            }
-            Err((path, message)) => {
-                record_exclusion(run, &path, "unreadable", &message);
-                p.issue_count += 1;
-                if let Some(row) = direct.get_mut(&path) {
-                    row.complete = false;
-                }
-                if p.issues.len() < MAX_ISSUES {
-                    p.issues.push(DiskIssue {
-                        path: string(&path),
-                        kind: "unreadable".into(),
-                        message,
-                    });
-                }
-                continue;
-            }
-        };
-        let path = node.path.as_path();
-        if internal_cache_path(path) {
-            continue;
-        }
-        if scope_excluded(run, path) {
-            record_exclusion(run, path, "permission-excluded", PERMISSION_MESSAGE);
-            p.issue_count += 1;
-            if let Some(row) = path.parent().and_then(|parent| direct.get_mut(parent)) {
-                row.complete = false;
-            }
-            if p.issues.len() < MAX_ISSUES {
-                p.issues.push(DiskIssue {
-                    path: string(path),
-                    kind: "permission-excluded".into(),
-                    message: PERMISSION_MESSAGE.into(),
-                });
-            }
-            continue;
-        }
-        let metadata = if let Some(parent) = stack.last() {
-            parent.node_metadata(&node)
-        } else if let Some(error) = &node.error {
-            Err(std::io::Error::other(error.clone()))
-        } else {
-            node.metadata
-                .clone()
-                .map(Ok)
-                .unwrap_or_else(|| InventoryMeta::read(path))
-        };
-        let meta = match metadata {
-            Ok(m) => m,
-            Err(e) => {
-                record_exclusion(run, path, "unreadable", &e.to_string());
-                p.issue_count += 1;
-                if let Some(row) = path.parent().and_then(|parent| direct.get_mut(parent)) {
-                    row.complete = false;
-                }
-                if p.issues.len() < MAX_ISSUES {
-                    p.issues.push(DiskIssue {
-                        path: string(path),
-                        kind: "unreadable".into(),
-                        message: e.to_string(),
-                    });
-                }
-                continue;
-            }
-        };
-        if (if path == job {
-            excluded(path)
-        } else {
-            excluded_child(path)
-        }) || meta.dataless
-        {
-            record_exclusion(
-                run,
-                path,
-                "cloud-excluded",
-                "Skipped cloud storage or a dataless placeholder to avoid downloading content",
-            );
-            p.issue_count += 1;
-            if let Some(row) = path.parent().and_then(|parent| direct.get_mut(parent)) {
-                row.complete = false;
-            }
-            if p.issues.len() < MAX_ISSUES {
-                p.issues.push(DiskIssue { path: string(path), kind: "cloud-excluded".into(), message: "Skipped cloud storage or a dataless placeholder to avoid downloading content".into() });
-            }
-            continue;
-        }
-        #[cfg(unix)]
-        if meta.directory && (meta.mount || (root_device != 0 && meta.device != root_device)) {
-            record_exclusion(
-                run,
-                path,
-                "mount-excluded",
-                "Skipped a different filesystem",
-            );
-            p.issue_count += 1;
-            if let Some(row) = path.parent().and_then(|parent| direct.get_mut(parent)) {
-                row.complete = false;
-            }
-            if p.issues.len() < MAX_ISSUES {
-                p.issues.push(DiskIssue {
-                    path: string(path),
-                    kind: "mount-excluded".into(),
-                    message: "Skipped a different filesystem".into(),
-                });
-            }
-            continue;
-        }
-        let dir = meta.directory;
-        let mut opened_directory = false;
-        if dir {
-            // Deep app trees cannot consume the allowance for the roots'
-            // direct children or the next layer (including Home dotfolders).
-            if run
-                .index_budget
-                .lock()
-                .is_ok_and(|mut budget| budget.retain(path, root, p.root_is_home))
-            {
-                retained.insert(path.to_path_buf());
-            } else {
-                mark_index_limited(run);
-            }
-            let mut row = new_entry(path, true);
-            row.complete = true;
-            direct.insert(path.to_path_buf(), row);
-            let opened = if stack.len() >= 64 {
-                Err("Directory nesting exceeds the bounded 64-handle traversal limit".to_string())
-            } else {
-                let reader = if let Some(parent) = stack.last() {
-                    parent.open_child(path, native && run.allow_protected, &meta)
-                } else if let Some(queued) = queued {
-                    DirectoryFrame::open_job(queued, native && run.allow_protected)
-                } else {
-                    DirectoryFrame::open_on_device(
-                        path,
-                        native && run.allow_protected,
-                        Some(meta.device),
-                    )
-                };
-                reader.map_err(|e| e.to_string()).map(|mut frame| {
-                    frame.inventory = inventory_layer(run, path, &meta);
-                    stack.push(frame);
-                    opened_directory = true;
-                })
-            };
-            if let Err(message) = opened {
-                record_exclusion(run, path, "unreadable", &message);
-                if let Some(row) = direct.get_mut(path) {
-                    row.complete = false;
-                }
-                p.issue_count += 1;
-                if p.issues.len() < MAX_ISSUES {
-                    p.issues.push(DiskIssue {
-                        path: string(path),
-                        kind: "unreadable".into(),
-                        message,
-                    });
-                }
             }
         }
-        if !dir {
-            if let Some(layer) = stack.last_mut().and_then(|frame| frame.inventory.as_mut()) {
-                layer.observe(path, &meta);
-            } else if let Ok(recorder) = run.recorder.lock() {
-                if let Some(recorder) = recorder.as_ref() {
-                    recorder.mark_incomplete();
-                }
-            }
-        }
-        let (bytes, logical) = attributed_bytes(&meta, path, seen);
-        if dir {
-            p.dirs += 1;
-        } else {
-            p.files += 1;
-        }
-        p.bytes += bytes;
-        p.logical += logical;
-        // Count a file only in its direct parent; descendants are folded once
-        // when their directory frame closes (no per-file ancestor walk).
-        let owner = if dir { Some(path) } else { path.parent() };
-        if let Some(row) = owner.and_then(|owner| direct.get_mut(owner)) {
-            row.allocated_bytes += bytes;
-            row.logical_bytes += logical;
-            row.file_count += u64::from(!dir);
-            row.directory_count += u64::from(dir);
-        }
-        // A single shallow job row gives useful live progress without copying the index.
-        if path == job && dir && job != root {
-            retain_shallow(&mut p, job, new_entry(job, true));
-        }
-        if let Some(row) = p.rows.get_mut(job) {
-            row.allocated_bytes += bytes;
-            row.logical_bytes += logical;
-            row.file_count += u64::from(!dir);
-            row.directory_count += u64::from(dir);
-        }
-        if dir && !opened_directory {
-            fold_directory(path, root, &mut direct, &mut retained, &mut p);
-        }
-        if !dir {
-            record_file_detail(run, &mut p, path, bytes, logical);
-        }
-        if !dir && !meta.symlink && (meta.links <= 1 || bytes != 0 || logical != 0) {
-            record_large_file(&mut p, path, bytes, logical);
-        }
-        if last.elapsed() >= Duration::from_millis(PUBLISH_MS as u64) {
-            p.current = path.to_path_buf();
-            flush(run, &mut p);
-            p.issue_count = 0;
+        if publish_due {
+            worker.publish(run, &mut p);
             last = Instant::now();
         }
     }
-    // Cancellation leaves open frames. Fold their partial counters in postorder.
-    let mut remaining: Vec<_> = direct.keys().cloned().collect();
-    remaining.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
-    for path in remaining {
-        if let Some(row) = direct.get_mut(&path) {
-            row.complete = false;
-        }
-        fold_directory(&path, root, &mut direct, &mut retained, &mut p);
+    while !stack.is_empty() {
+        close_directory(worker, &mut stack, split_parent.as_ref(), &mut p, true);
     }
-    flush(run, &mut p);
+    // The live row may not be shallow enough for emit_directory to replace.
+    if live && !shallow_directory(job_path, root, p.root_is_home) {
+        p.rows.remove(job_path);
+    }
+    worker.publish(run, &mut p);
+}
+fn close_directory(
+    worker: &mut ScanWorker,
+    stack: &mut Vec<ActiveDirectory>,
+    job_parent: Option<&Arc<SplitParent>>,
+    p: &mut Progress,
+    cancelled: bool,
+) {
+    let ActiveDirectory {
+        mut reader,
+        mut totals,
+        retained,
+        split,
+        ..
+    } = stack.pop().unwrap();
+    if !cancelled {
+        worker.close_layer(reader.inventory.take());
+    }
+    totals.complete &= !cancelled;
+    let directory = ClosedDirectory {
+        path: reader.path,
+        totals,
+        retained,
+    };
+    if let Some(split) = split {
+        if let Some(ready) = split.close(directory) {
+            let totals = emit_directory(ready, p);
+            propagate_split(split.parent.clone(), totals, p);
+        }
+    } else {
+        let totals = emit_directory(directory, p);
+        if let Some(parent) = stack.last_mut() {
+            parent.totals.merge(totals);
+        } else {
+            propagate_split(job_parent.cloned(), totals, p);
+        }
+    }
 }
 // Only multiply linked non-directories need a ledger. Workers initially charge
 // the first encounter, then finalization moves that charge to a stable path.
@@ -5277,7 +6626,7 @@ fn normalize_hardlink_ownership(run: &Run, seen: &Mutex<HardlinkOwners>, roots: 
                 value.saturating_sub(bytes)
             };
         };
-        if let Some(row) = index.get_mut(&key) {
+        if let Some(row) = index.rows.get_mut(&key) {
             update(&mut row.allocated_bytes, owner.allocated);
             update(&mut row.logical_bytes, owner.logical);
         }
@@ -5359,31 +6708,25 @@ fn normalize_hardlink_ownership(run: &Run, seen: &Mutex<HardlinkOwners>, roots: 
     snapshot.entries.extend(largest);
 }
 
-fn inventory_layer(run: &Run, path: &Path, meta: &InventoryMeta) -> Option<incremental::Layer> {
-    run.recorder
-        .lock()
-        .ok()
-        .and_then(|recorder| recorder.as_ref().map(|recorder| recorder.layer(path, meta)))
-}
-fn merge_inventory(run: &Run, layer: Option<incremental::Layer>) {
-    if let Some(layer) = layer {
-        if let Ok(recorder) = run.recorder.lock() {
-            if let Some(recorder) = recorder.as_ref() {
-                recorder.merge(layer);
-            }
-        }
-    }
-}
-fn record_exclusion(run: &Run, path: &Path, kind: &str, message: &str) {
+fn record_exclusion_with(
+    run: &Run,
+    recorder: Option<&incremental::Recorder>,
+    path: &Path,
+    kind: &str,
+    message: &str,
+) {
     if kind == "unreadable" {
         // This must survive the bounded issue list and an absent optional index.
         run.measurement_gap.store(true, Ordering::Relaxed);
     }
-    if let Ok(recorder) = run.recorder.lock() {
-        if let Some(recorder) = recorder.as_ref() {
-            recorder.exclude(path, kind, message);
-        }
+    if let Some(recorder) = recorder {
+        recorder.exclude(path, kind, message);
     }
+}
+#[cfg(test)]
+fn record_exclusion(run: &Run, path: &Path, kind: &str, message: &str) {
+    let recorder = run.recorder.lock().unwrap();
+    record_exclusion_with(run, recorder.as_ref(), path, kind, message);
 }
 
 fn scan_with_incremental(
@@ -5417,9 +6760,12 @@ fn scan_with_incremental(
     }
     // FSEvents cannot prove query synchronization on macOS. Every fresh result
     // therefore comes from this single complete native metadata walk.
-    scan_roots_with_workers(run.clone(), roots, workers);
+    let traversed = scan_roots_with_workers(run.clone(), roots, workers);
     if let Ok(mut target) = run.recorder.lock() {
         *target = None;
+    }
+    if !traversed {
+        return;
     }
     let mut reused_store_rows = false;
     if let Some(session) = &mut session {
@@ -5477,12 +6823,15 @@ fn scan_with_incremental(
     }
 }
 
+fn large_file_candidate(p: &Progress, bytes: u64) -> bool {
+    p.largest_floor.is_none_or(|floor| bytes > floor)
+        && (p.largest.len() < MAX_LARGE_FILES
+            || p.largest
+                .last()
+                .is_some_and(|entry| bytes > entry.allocated_bytes))
+}
 fn record_large_file(p: &mut Progress, path: &Path, bytes: u64, logical: u64) {
-    if p.largest.len() == MAX_LARGE_FILES
-        && p.largest
-            .last()
-            .is_some_and(|entry| bytes <= entry.allocated_bytes)
-    {
+    if !large_file_candidate(p, bytes) {
         return;
     }
     let mut row = new_entry(path, false);
@@ -5497,30 +6846,42 @@ fn record_large_file(p: &mut Progress, path: &Path, bytes: u64, logical: u64) {
     p.largest.truncate(MAX_LARGE_FILES);
 }
 
-/// A producer streams direct children, so a flat folder cannot build a queue
-/// proportional to its width. Known file metadata is accumulated before
-/// publishing, while subtree jobs retain the original depth-first accounting.
+/// Direct root files are measured by producers, leaving workers free to take
+/// subtrees. The callback can wait for queue capacity without retaining the
+/// root's whole set of children in memory.
 fn queue_root(
     run: &Run,
     root: &Path,
     seen: &Mutex<HardlinkOwners>,
-    sender: &std::sync::mpsc::SyncSender<ScanJob>,
     root_index: usize,
+    budget: Option<&Arc<ScanBudget>>,
+    mut submit: impl FnMut(ScanJob) -> bool,
 ) {
-    let report = |path: &Path, kind: &str, message: String| {
-        record_exclusion(run, path, kind, &message);
+    let mut worker = ScanWorker::new(run);
+    let mut p = worker.progress(root);
+    let report = |worker: &ScanWorker, path: &Path, kind: &str, message: String| {
+        record_exclusion_with(run, worker.recorder.as_ref(), path, kind, &message);
         if let Ok(mut s) = run.snapshot.lock() {
             issue(&mut s, path, kind, message);
         }
     };
-    if scope_excluded(run, root) {
-        report(root, "permission-excluded", PERMISSION_MESSAGE.into());
+    if internal_cache_path(root) {
         return;
     }
-    let meta = match InventoryMeta::read(root) {
+    if scope_excluded(run, root) {
+        report(
+            &worker,
+            root,
+            "permission-excluded",
+            PERMISSION_MESSAGE.into(),
+        );
+        return;
+    }
+    let meta = match InventoryMeta::read_with_budget(root, budget) {
         Ok(meta) if meta.directory => meta,
         Ok(_) => {
             report(
+                &worker,
                 root,
                 "unreadable",
                 "Scan root is no longer a directory".into(),
@@ -5528,30 +6889,32 @@ fn queue_root(
             return;
         }
         Err(error) => {
-            report(root, "unreadable", error.to_string());
+            report(&worker, root, "unreadable", error.to_string());
             return;
         }
     };
     if excluded(root) || meta.dataless {
         report(
+            &worker,
             root,
             "cloud-excluded",
             "Cloud storage is excluded to avoid content downloads".into(),
         );
         return;
     }
-    let mut children = match DirectoryFrame::open_verified(root, run.allow_protected, &meta) {
+    let mut children = match DirectoryFrame::open_verified(root, run.allow_protected, &meta, budget)
+    {
         Ok(children) => children,
         Err(error) => {
-            report(root, "unreadable", error.to_string());
+            report(&worker, root, "unreadable", error.to_string());
             return;
         }
     };
     #[cfg(target_os = "macos")]
-    let anchor = match children.anchor() {
+    let anchor = match children.anchor(budget.map(ScanBudget::reserved_slot)) {
         Ok(anchor) => anchor,
         Err(error) => {
-            report(root, "unreadable", error.to_string());
+            report(&worker, root, "unreadable", error.to_string());
             return;
         }
     };
@@ -5568,133 +6931,261 @@ fn queue_root(
         }
         s.entries.push(row);
     }
-    children.inventory = inventory_layer(run, root, &meta);
-    let progress = || Progress {
-        root: root.to_path_buf(),
-        current: root.to_path_buf(),
-        ..Progress::default()
-    };
-    let mut files = progress();
+    children.inventory = worker.layer(root, &meta);
+    let rules = ChildRules::new(root, run.allow_protected, worker.home.as_deref());
     let mut last = Instant::now();
+    let mut done = false;
     while !run.cancelled.load(Ordering::Relaxed) {
-        let Some(child) = children.next() else { break };
-        let child = match child {
-            Ok(child) => child,
-            Err(error) => {
-                report(root, "unreadable", error.to_string());
-                continue;
+        let next = read_child(
+            run,
+            &mut worker,
+            &mut p,
+            &mut children,
+            &rules,
+            seen,
+            meta.device,
+            false,
+        );
+        match next {
+            Some(ChildStep::Directory(path, metadata)) => {
+                let job = ScanJob {
+                    root_index,
+                    path,
+                    metadata,
+                    root_device: meta.device,
+                    depth: 1,
+                    split_parent: None,
+                    #[cfg(target_os = "macos")]
+                    parent: anchor.clone(),
+                };
+                if !submit(job) {
+                    break;
+                }
             }
-        };
-        if internal_cache_path(&child.path) {
-            continue;
-        }
-        if scope_excluded(run, &child.path) {
-            report(
-                &child.path,
-                "permission-excluded",
-                PERMISSION_MESSAGE.into(),
-            );
-            continue;
-        }
-        let metadata = match children.node_metadata(&child) {
-            Ok(metadata) => metadata,
-            Err(error) => {
-                report(&child.path, "unreadable", error.to_string());
-                continue;
+            None => {
+                done = true;
+                break;
             }
-        };
-        if excluded_child(&child.path) || metadata.dataless {
-            report(
-                &child.path,
-                "cloud-excluded",
-                "Skipped cloud storage or a dataless placeholder to avoid downloading content"
-                    .into(),
-            );
-            continue;
+            _ => {}
         }
-        if metadata.directory {
-            let job = ScanJob {
-                root_index,
-                path: child.path,
-                metadata,
-                root_device: meta.device,
-                #[cfg(target_os = "macos")]
-                parent: anchor.clone(),
-            };
-            if sender.send(job).is_err() {
-                return;
-            }
-            continue;
-        }
-        if let Some(layer) = children.inventory.as_mut() {
-            layer.observe(&child.path, &metadata);
-        }
-        let (bytes, logical) = attributed_bytes(&metadata, &child.path, seen);
-        files.files += 1;
-        files.bytes += bytes;
-        files.logical += logical;
-        record_file_detail(run, &mut files, &child.path, bytes, logical);
-        if !metadata.symlink && (metadata.links <= 1 || bytes != 0 || logical != 0) {
-            record_large_file(&mut files, &child.path, bytes, logical);
-        }
-        if files.files as usize >= FILE_BATCH_SIZE
+        if p.files as usize >= FILE_BATCH_SIZE
             || last.elapsed() >= Duration::from_millis(PUBLISH_MS as u64)
         {
-            flush(run, &mut files);
+            worker.publish(run, &mut p);
             last = Instant::now();
         }
     }
-    if files.files != 0 {
-        flush(run, &mut files);
+    if p.files != 0 || p.issue_count != 0 {
+        worker.publish(run, &mut p);
     }
-    merge_inventory(run, children.inventory.take());
+    if done {
+        worker.close_layer(children.inventory.take());
+        worker.flush_layers();
+    }
+}
+
+#[derive(Default)]
+struct ScanQueueState {
+    jobs: VecDeque<ScanJob>,
+    producers: usize,
+    in_flight: usize,
+    aborted: bool,
+}
+struct ScanQueue {
+    state: Mutex<ScanQueueState>,
+    descriptors: Arc<ScanBudget>,
+    ready: Condvar,
+    space: Condvar,
+    idle: AtomicUsize,
+    #[cfg(test)]
+    shares: AtomicUsize,
+}
+impl ScanQueue {
+    fn new(producers: usize, descriptors: Arc<ScanBudget>) -> Self {
+        Self {
+            state: Mutex::new(ScanQueueState {
+                producers,
+                ..ScanQueueState::default()
+            }),
+            descriptors,
+            ready: Condvar::new(),
+            space: Condvar::new(),
+            idle: AtomicUsize::new(0),
+            #[cfg(test)]
+            shares: AtomicUsize::new(0),
+        }
+    }
+    fn submit_root(&self, run: &Run, job: ScanJob, prefer: bool) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        while state.jobs.len() >= QUEUED_JOBS
+            && !state.aborted
+            && !run.cancelled.load(Ordering::Relaxed)
+        {
+            state = self
+                .space
+                .wait(state)
+                .unwrap_or_else(|error| error.into_inner());
+        }
+        if state.aborted || run.cancelled.load(Ordering::Relaxed) {
+            return false;
+        }
+        if prefer {
+            state.jobs.push_front(job);
+        } else {
+            state.jobs.push_back(job);
+        }
+        self.ready.notify_one();
+        true
+    }
+    fn try_share(&self, run: &Run, job: impl FnOnce() -> Option<ScanJob>) -> bool {
+        if self.idle.load(Ordering::Relaxed) == 0 {
+            return false;
+        }
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if state.aborted
+            || run.cancelled.load(Ordering::Relaxed)
+            || state.jobs.len() >= QUEUED_JOBS.min(self.idle.load(Ordering::Relaxed))
+        {
+            return false;
+        }
+        let Some(job) = job() else {
+            return false;
+        };
+        // Push stolen work at the front to deliver it promptly to the waiter.
+        // Producers keep normal FIFO enumeration order.
+        state.jobs.push_front(job);
+        #[cfg(test)]
+        self.shares.fetch_add(1, Ordering::Relaxed);
+        self.ready.notify_one();
+        true
+    }
+    fn take(&self) -> Option<InFlight<'_>> {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        loop {
+            if state.aborted {
+                return None;
+            }
+            if let Some(job) = state.jobs.pop_front() {
+                state.in_flight += 1;
+                self.space.notify_one();
+                return Some(InFlight { job, queue: self });
+            }
+            if state.producers == 0 && state.in_flight == 0 {
+                return None;
+            }
+            self.idle.fetch_add(1, Ordering::Relaxed);
+            state = self
+                .ready
+                .wait(state)
+                .unwrap_or_else(|error| error.into_inner());
+            self.idle.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+    fn finish(&self, producer: bool) {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if producer {
+            state.producers -= 1;
+        } else {
+            state.in_flight -= 1;
+        }
+        if std::thread::panicking() {
+            state.aborted = true;
+            self.space.notify_all();
+        }
+        if state.aborted || (state.producers == 0 && state.in_flight == 0) {
+            self.ready.notify_all();
+        }
+    }
+}
+struct InFlight<'a> {
+    job: ScanJob,
+    queue: &'a ScanQueue,
+}
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.queue.finish(false);
+    }
+}
+struct RootProducer<'a>(&'a ScanQueue);
+impl Drop for RootProducer<'_> {
+    fn drop(&mut self) {
+        self.0.finish(true);
+    }
 }
 
 #[cfg(test)]
 fn scan_roots(run: Arc<Run>, roots: Vec<PathBuf>) {
-    scan_roots_with_workers(run, roots, WORKERS);
+    scan_roots_with_workers(run, roots, scan_workers());
 }
 
-fn scan_roots_with_workers(run: Arc<Run>, roots: Vec<PathBuf>, workers: usize) {
-    let seen = Mutex::new(HardlinkOwners::new());
-    std::thread::scope(|scope| {
-        let (sender, receiver) = std::sync::mpsc::sync_channel::<ScanJob>(QUEUED_JOBS);
-        let receiver = Arc::new(Mutex::new(receiver));
-        for _ in 0..workers {
-            let receiver = Arc::clone(&receiver);
-            let (run, roots, seen) = (&run, &roots, &seen);
-            scope.spawn(move || loop {
-                let job = receiver.lock().unwrap_or_else(|e| e.into_inner()).recv();
-                let Ok(job) = job else {
-                    break;
-                };
-                if run.cancelled.load(Ordering::Relaxed) {
-                    break;
-                }
-                scan_queued_subtree(run, &job, &roots[job.root_index], seen, true);
-            });
+fn traverse_roots(
+    run: &Run,
+    roots: &[PathBuf],
+    seen: &Mutex<HardlinkOwners>,
+    descriptors: Arc<ScanBudget>,
+) {
+    // Under extreme FD pressure use cohorts. Fully drain and release one
+    // queue's pinned roots before starting any producer from the next batch.
+    let multiple_roots = roots.len() > 1;
+    for batch in roots.chunks(descriptors.root_batch()) {
+        if run.cancelled.load(Ordering::Relaxed) {
+            break;
         }
-        // The producers can stop even when workers leave early on cancellation.
-        drop(receiver);
-        for (index, root) in roots.iter().enumerate() {
-            let (run, seen) = (&run, &seen);
-            if roots.len() > 1 && root == Path::new("/Applications") {
-                let (apps, jobs) = std::sync::mpsc::sync_channel::<ScanJob>(QUEUED_JOBS);
-                scope.spawn(move || queue_root(run, root, seen, &apps, index));
-                scope.spawn(move || {
-                    for job in jobs {
-                        if run.cancelled.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        scan_queued_subtree(run, &job, root, seen, true);
-                    }
-                });
-            } else {
-                let sender = sender.clone();
-                scope.spawn(move || queue_root(run, root, seen, &sender, index));
+        let queue = &ScanQueue::new(batch.len(), descriptors.clone());
+        std::thread::scope(|scope| {
+            for _ in 0..descriptors.workers() {
+                scope.spawn(move || scan_queue(run, batch, seen, queue));
             }
+            for (index, root) in batch.iter().enumerate() {
+                scope.spawn(move || {
+                    let _producer = RootProducer(queue);
+                    // Preserve early app attribution without a separate set of workers.
+                    let prefer = multiple_roots && root == Path::new("/Applications");
+                    queue_root(run, root, seen, index, Some(&queue.descriptors), |job| {
+                        queue.submit_root(run, job, prefer)
+                    });
+                });
+            }
+        });
+    }
+}
+
+fn scan_queue(run: &Run, roots: &[PathBuf], seen: &Mutex<HardlinkOwners>, queue: &ScanQueue) {
+    let mut worker = ScanWorker::new(run);
+    while let Some(task) = queue.take() {
+        let job = &task.job;
+        scan_subtree(
+            run,
+            &mut worker,
+            &job.path,
+            &roots[job.root_index],
+            seen,
+            true,
+            Some(job),
+            Some(queue),
+        );
+    }
+    worker.flush_layers();
+}
+
+fn scan_roots_with_workers(run: Arc<Run>, roots: Vec<PathBuf>, workers: usize) -> bool {
+    let seen = Mutex::new(HardlinkOwners::new());
+    match ScanBudget::acquire(roots.len(), workers, &run.cancelled) {
+        Ok(Some(descriptors)) => traverse_roots(&run, &roots, &seen, descriptors),
+        Ok(None) => {}
+        Err(error) => {
+            run.measurement_gap.store(true, Ordering::Relaxed);
+            if let Ok(mut s) = run.snapshot.lock() {
+                s.status = "failed".into();
+                s.freshness = "partial".into();
+                s.coverage_complete = false;
+                s.updated_at_ms = now_ms();
+                s.elapsed_ms = s.updated_at_ms.saturating_sub(s.started_at_ms);
+                issue(&mut s, Path::new(""), "scan-failed", error);
+            }
+            return false;
         }
-    });
+    }
     normalize_hardlink_ownership(&run, &seen, &roots);
     if let Ok(mut s) = run.snapshot.lock() {
         let complete = !coverage_issues(&run, &s) && !run.cancelled.load(Ordering::Relaxed);
@@ -5751,36 +7242,63 @@ fn scan_roots_with_workers(run: Arc<Run>, roots: Vec<PathBuf>, workers: usize) {
             }
         }
     }
+    true
 }
 fn bundle_id(path: &Path) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    const LIMIT: u64 = 16 * 1024 * 1024;
     let contents = path.join("Contents");
-    let plist = contents.join("Info.plist");
-    for component in [path, contents.as_path(), plist.as_path()] {
+    let info_path = contents.join("Info.plist");
+    for component in [path, contents.as_path()] {
         let metadata = fs::symlink_metadata(component).ok()?;
-        if metadata.file_type().is_symlink() || placeholder(&metadata) {
+        if !metadata.is_dir() || metadata.file_type().is_symlink() || placeholder(&metadata) {
             return None;
         }
     }
-    if fs::symlink_metadata(&plist).ok()?.len() > 16 * 1024 * 1024 {
+    let metadata = fs::symlink_metadata(&info_path).ok()?;
+    if !metadata.is_file() || placeholder(&metadata) || metadata.len() > LIMIT {
         return None;
     }
-    let output = crate::processes::bounded_output(
-        Command::new("/usr/bin/plutil").args([
-            "-extract",
-            "CFBundleIdentifier",
-            "raw",
-            "-o",
-            "-",
-            &string(&plist),
-        ]),
-        Duration::from_secs(2),
-    )
-    .ok()?;
-    if !output.status.success() {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = options.open(&info_path).ok()?;
+    let opened = file.metadata().ok()?;
+    if !opened.is_file() || placeholder(&opened) || opened.len() > LIMIT {
         return None;
     }
-    let id = String::from_utf8(output.stdout).ok()?.trim().to_string();
-    (!id.is_empty() && id.len() < 256 && !id.contains('/') && !id.contains("..")).then_some(id)
+    let mut data = Vec::with_capacity(opened.len() as usize);
+    (&mut file).take(LIMIT + 1).read_to_end(&mut data).ok()?;
+    if data.len() as u64 > LIMIT {
+        return None;
+    }
+    let id = match plist::bundle_identifier(&data) {
+        plist::PlistLookup::Recognized(value) => value?,
+        plist::PlistLookup::Unsupported => {
+            // Use the descriptor already checked above. Don't re-resolve a
+            // bundle path or a plist that could have become a symlink.
+            file.seek(SeekFrom::Start(0)).ok()?;
+            let output = crate::processes::bounded_output(
+                Command::new("/usr/bin/plutil")
+                    .args(["-extract", "CFBundleIdentifier", "raw", "-o", "-", "-"])
+                    .stdin(std::process::Stdio::from(file)),
+                Duration::from_secs(2),
+            )
+            .ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            String::from_utf8(output.stdout).ok()?
+        }
+    };
+    let id = id.trim();
+    (!id.is_empty() && id.len() < 256 && !id.contains('/') && !id.contains(".."))
+        .then(|| id.to_owned())
 }
 fn application_attribution(run: &Run) -> Vec<DiskApplication> {
     let Ok((entries, mut candidates)) = run
@@ -5912,7 +7430,8 @@ mod tests {
             }),
             cancelled: AtomicBool::new(false),
             measurement_gap: AtomicBool::new(false),
-            index: Mutex::new(HashMap::new()),
+            index: Mutex::new(DirectoryIndex::new().into()),
+            lazy_index: None,
             file_details: Mutex::new(FileDetails::default()),
             file_details_full: AtomicBool::new(false),
             file_detail_limit_mib: configured_cache_limit(),
@@ -5925,6 +7444,174 @@ mod tests {
             managed: false,
             recorder: Mutex::new(None),
         })
+    }
+    #[test]
+    fn resident_adjacency_matches_full_projection_with_missing_ancestors_and_replacements() {
+        let root = "/fixture";
+        let run = fixture_run(Path::new(root));
+        let mut source = run.snapshot.lock().unwrap();
+        source.status = "complete".into();
+        let mut summary = treemap_test_row(root, 500, true);
+        summary.directory_count = 6;
+        summary.file_count = 7;
+        source.entries.push(summary.clone());
+        // A live shallow row can exist even when the index clipped it.
+        let mut child = treemap_test_row("/fixture/child", 110, true);
+        child.directory_count = 5;
+        source.entries.push(child);
+        let mut sample = new_entry(Path::new("/fixture/child/grand/file"), false);
+        sample.allocated_bytes = 13;
+        source.entries.push(sample);
+        for path in ["/fixture/child/grand", "/unrelated"] {
+            source.issues.push(DiskIssue {
+                path: path.into(),
+                kind: "unreadable".into(),
+                message: "fixture issue".into(),
+            });
+        }
+        let mut index = run.index.lock().unwrap();
+        // The live root summary must win over its initially indexed inode.
+        let old = treemap_test_row(root, 1, true);
+        index.insert(old.path.clone(), old);
+        for (path, bytes) in [
+            ("/fixture/child/grand", 90),
+            ("/fixture/child/grand/third", 20),
+            ("/fixture/child/grand/third/fourth", 10),
+            ("/fixture/missing/orphan/high-bytes", 9_999),
+            ("/unrelated/large", 8_888),
+        ] {
+            index.insert(path.into(), treemap_test_row(path, bytes, true));
+        }
+        for _ in 0..2 {
+            let view = snapshot_view_rows(&source, Path::new(root), &index, false).unwrap();
+            let baseline = treemap_extra_rows(
+                &view.roots,
+                &view.entries,
+                index
+                    .values()
+                    .chain(source.entries.iter().filter(|row| row.kind == "file")),
+            );
+            assert_eq!(
+                serde_json::to_value(&view.treemap_entries).unwrap(),
+                serde_json::to_value(&baseline).unwrap()
+            );
+            assert_eq!(
+                view.entries
+                    .iter()
+                    .map(|row| row.path.as_str())
+                    .collect::<Vec<_>>(),
+                [root, "/fixture/child", "/fixture/child/grand"]
+            );
+            assert_eq!(
+                (
+                    view.allocated_bytes,
+                    view.scanned_files,
+                    view.scanned_directories
+                ),
+                (500, 7, 6)
+            );
+            assert_eq!(view.issues.len(), 1);
+            assert!(view.view_detail_complete);
+            // Replacing a finalized row cannot insert another adjacency edge.
+            let path = "/fixture/child/grand";
+            index.insert(path.into(), treemap_test_row(path, 99, true));
+            assert_eq!(index.children("/fixture/child").count(), 1);
+        }
+        source.entries.clear();
+        index.remove(root);
+        index.insert("legacy-key".into(), summary);
+        let view = snapshot_view_rows(&source, Path::new(root), &index, false).unwrap();
+        assert_eq!(view.allocated_bytes, 500);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn native_capacity_matches_df_units_and_missing_path_fails() {
+        let root = fixture();
+        let (total, available) = filesystem_capacity(&root).unwrap();
+        let output = crate::processes::bounded_output(
+            Command::new("/bin/df").arg("-kP").arg(&root),
+            Duration::from_secs(3),
+        )
+        .unwrap();
+        assert!(output.status.success());
+        let text = String::from_utf8(output.stdout).unwrap();
+        let blocks = text
+            .lines()
+            .last()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse::<u64>()
+            .unwrap();
+        assert_eq!(total, blocks * 1024);
+        assert!(available <= total);
+        assert!(filesystem_capacity(&root.join("missing")).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn live_bulk_page_matches_descriptor_listing_for_files_dirs_and_links() {
+        use std::os::unix::fs::symlink;
+        let root = fixture();
+        let file = root.join("a.bin");
+        fs::write(&file, [0x5a; 8192]).unwrap();
+        fs::hard_link(&file, root.join("b.bin")).unwrap();
+        symlink(&file, root.join("alias")).unwrap();
+        let run = fixture_run(&root);
+        scan_roots(run.clone(), vec![root.clone()]);
+        let device = source_device(&run, &root).unwrap();
+        let mut portable = DirectoryFrame::open_layer(&root, device).unwrap();
+        let mut native = DirectoryFrame::open_on_device(&root, true, device).unwrap();
+        assert!(matches!(native.reader, DirectoryReader::Bulk(_)));
+        let after = string(&file);
+        let old = directory_page_from_reader(&run, &root, Some(&after), 2, &mut portable).unwrap();
+        let new = directory_page_from_reader(&run, &root, Some(&after), 2, &mut native).unwrap();
+        assert!(new.has_more);
+        assert_eq!(new.next_after_path, old.next_after_path);
+        assert_eq!(
+            serde_json::to_value(new.entries).unwrap(),
+            serde_json::to_value(old.entries).unwrap()
+        );
+        assert!(new.issues.is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn bundle_identifier_io_preserves_validation_and_rejects_symlink_plists() {
+        let root = fixture();
+        let app = root.join("Example.app");
+        let info = app.join("Contents/Info.plist");
+        fs::create_dir_all(info.parent().unwrap()).unwrap();
+        let xml = |id| {
+            format!(
+                "<plist><dict><key>CFBundleIdentifier</key><string>{id}</string></dict></plist>"
+            )
+        };
+        fs::write(&info, xml(" com.example.valid ")).unwrap();
+        assert_eq!(bundle_id(&app).as_deref(), Some("com.example.valid"));
+        fs::write(&info, xml("com.example..bad")).unwrap();
+        assert_eq!(bundle_id(&app), None);
+        fs::write(&info, xml("com.example.valid")).unwrap();
+        let renamed = info.with_extension("original");
+        fs::rename(&info, &renamed).unwrap();
+        std::os::unix::fs::symlink(&renamed, &info).unwrap();
+        assert_eq!(bundle_id(&app), None);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn bundle_identifier_uses_native_fallback_for_latin1_xml() {
+        let root = fixture();
+        let app = root.join("Latin-1.app");
+        let plist = app.join("Contents/Info.plist");
+        fs::create_dir_all(plist.parent().unwrap()).unwrap();
+        fs::write(plist, plist::LATIN1_FIXTURE).unwrap();
+        assert_eq!(bundle_id(&app).as_deref(), Some("com.example.latin"));
+        fs::remove_dir_all(root).unwrap();
     }
     fn run_fixture(root: &Path) -> DiskScan {
         let run = fixture_run(root);
@@ -6097,6 +7784,381 @@ mod tests {
         ] {
             assert!(!protected_path_with_home(Path::new(path), home), "{path}");
         }
+    }
+    #[test]
+    fn borrowed_child_policy_matches_full_lexical_protection() {
+        use std::ffi::OsStr;
+        for home in ["/Users/TestKr", "/Users", "/opt/user", "/"] {
+            let home = Path::new(home);
+            for parent in [
+                "/",
+                "/Users",
+                "/Users/TestKr",
+                "/Users/TestKr/project",
+                "/opt/user",
+                "/System/Volumes/Data",
+                "/System/Volumes/Data/Users/TestKr",
+            ] {
+                let parent = Path::new(parent);
+                if protected_path_with_home(parent, home) {
+                    continue;
+                }
+                let rules = ChildRules::new(parent, false, Some(home));
+                for name in [
+                    "library",
+                    "TESTKR",
+                    "TestKr",
+                    "Private",
+                    "DOCUMENTS",
+                    "projects",
+                    "ordinary",
+                    "Albums.PHOTOLIBRARY",
+                    "Albüm.photoslibrary",
+                    ".trash",
+                ] {
+                    let name = OsStr::new(name);
+                    let fallback = || protected_path_with_home(&parent.join(name), home);
+                    assert_eq!(
+                        rules.denies(name, fallback),
+                        fallback(),
+                        "{parent:?}/{name:?} ({home:?})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn idle_workers_take_shallow_jobs_without_changing_exact_recursive_rows() {
+        let root = fixture();
+        let roots = [root.clone()];
+        let big = root.join("nested/a");
+        fs::create_dir_all(&big).unwrap();
+        let owner = big.join("payload");
+        fs::write(&owner, [3u8; 8192]).unwrap();
+        for n in 0..32 {
+            let branch = root.join(format!("nested/branch-{n}/leaf"));
+            fs::create_dir_all(&branch).unwrap();
+            fs::write(branch.join("data"), [1u8; 512]).unwrap();
+            fs::hard_link(&owner, branch.join("alias")).unwrap();
+        }
+        let excluded = root.join("nested/Library/CloudStorage");
+        fs::create_dir_all(&excluded).unwrap();
+        fs::write(excluded.join("never-measured"), [5u8; 32768]).unwrap();
+        let serial = fixture_run(&root);
+        scan_roots_with_workers(serial.clone(), roots.to_vec(), 1);
+        let parallel = fixture_run(&root);
+        let seen = Mutex::new(HardlinkOwners::new());
+        let queue = ScanQueue::new(1, ScanBudget::fixture(1, 4, 48));
+        std::thread::scope(|scope| {
+            let producer = RootProducer(&queue);
+            for _ in 0..4 {
+                scope.spawn(|| scan_queue(&parallel, &roots, &seen, &queue));
+            }
+            let timeout = Instant::now() + Duration::from_secs(5);
+            while queue.idle.load(Ordering::Relaxed) < 4 {
+                assert!(
+                    Instant::now() < timeout,
+                    "workers did not wait on the queue"
+                );
+                std::thread::yield_now();
+            }
+            queue_root(
+                &parallel,
+                &root,
+                &seen,
+                0,
+                Some(&queue.descriptors),
+                |job| queue.submit_root(&parallel, job, false),
+            );
+            drop(producer);
+        });
+        assert!(
+            queue.shares.load(Ordering::Relaxed) > 0,
+            "fixture did not share a subtree"
+        );
+        normalize_hardlink_ownership(&parallel, &seen, &roots);
+        let counters = |run: &Run| {
+            let s = run.snapshot.lock().unwrap();
+            (
+                s.allocated_bytes,
+                s.logical_bytes,
+                s.scanned_files,
+                s.scanned_directories,
+                s.issue_count,
+            )
+        };
+        let expected = counters(&serial);
+        assert_eq!(expected.1, 16384 + 8192 + 32 * 512);
+        assert_eq!(expected.2, 2 + 2 * 32);
+        assert_eq!(expected.4, 1);
+        assert_eq!(counters(&parallel), expected);
+        let serial_index = serial.index.lock().unwrap();
+        let parallel_index = parallel.index.lock().unwrap();
+        assert_eq!(serial_index.len(), parallel_index.len());
+        for (path, row) in serial_index
+            .iter()
+            .filter(|(name, _)| *name != &string(&root))
+        {
+            let other = &parallel_index[path];
+            assert_eq!(
+                (
+                    row.allocated_bytes,
+                    row.logical_bytes,
+                    row.file_count,
+                    row.directory_count,
+                    row.complete
+                ),
+                (
+                    other.allocated_bytes,
+                    other.logical_bytes,
+                    other.file_count,
+                    other.directory_count,
+                    other.complete
+                ),
+                "{path}"
+            );
+        }
+        let row = &parallel_index[&string(&root.join("nested"))];
+        assert!(!row.complete);
+        assert_eq!(row.logical_bytes, expected.1);
+        assert_eq!(row.file_count, expected.2);
+        drop(parallel_index);
+        drop(serial_index);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn deep_steal_preserves_exact_traversal_when_anchor_budget_is_exhausted() {
+        let root = fixture();
+        let roots = [root.clone()];
+        const BRANCHES: usize = 16;
+        const WORKERS: usize = 4;
+        for branch in 0..BRANCHES {
+            let mut leaf = root.join(format!("nested/branch-{branch}"));
+            for _ in 2..MAX_DIRECTORY_HANDLES {
+                leaf.push("d");
+            }
+            fs::create_dir_all(&leaf).unwrap();
+            fs::write(leaf.join("payload"), [1u8; 1024]).unwrap();
+        }
+        let counters = |run: &Run| {
+            let s = run.snapshot.lock().unwrap();
+            (
+                s.scanned_files,
+                s.scanned_directories,
+                s.logical_bytes,
+                s.allocated_bytes,
+                s.issue_count,
+            )
+        };
+        let mut limited = None;
+        for split_slots in [0, 1] {
+            let run = fixture_run(&root);
+            let seen = Mutex::new(HardlinkOwners::new());
+            let queue = ScanQueue::new(1, ScanBudget::fixture(1, WORKERS, split_slots));
+            std::thread::scope(|scope| {
+                let _producer = RootProducer(&queue);
+                for _ in 0..queue.descriptors.workers() {
+                    scope.spawn(|| scan_queue(&run, &roots, &seen, &queue));
+                }
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while queue.idle.load(Ordering::Relaxed) < WORKERS {
+                    assert!(
+                        Instant::now() < deadline,
+                        "workers did not wait on the queue"
+                    );
+                    std::thread::yield_now();
+                }
+                queue_root(&run, &root, &seen, 0, Some(&queue.descriptors), |job| {
+                    queue.submit_root(&run, job, false)
+                });
+            });
+            let (open, peak, limit, denied) = queue.descriptors.usage();
+            assert_eq!(open, 0, "a cursor or pinned directory leaked");
+            assert!(
+                (MAX_DIRECTORY_HANDLES + 1..=limit).contains(&peak),
+                "FD peak {peak} exceeds limit {limit} or did not exercise full depth"
+            );
+            let counts = counters(&run);
+            let branch_files = BRANCHES as u64;
+            assert_eq!(counts.0, 1 + branch_files);
+            assert_eq!(
+                counts.1,
+                3 + branch_files * (MAX_DIRECTORY_HANDLES as u64 - 1)
+            );
+            assert_eq!(counts.2, 16384 + branch_files * 1024);
+            assert_eq!(counts.4, 0);
+            let index = run.index.lock().unwrap();
+            let parent = &index[&string(&root.join("nested"))];
+            assert!(parent.complete);
+            assert_eq!(
+                (
+                    parent.file_count,
+                    parent.directory_count,
+                    parent.logical_bytes
+                ),
+                (counts.0, counts.1 - 1, counts.2)
+            );
+            let shares = queue.shares.load(Ordering::Relaxed);
+            if split_slots == 0 {
+                assert_eq!(shares, 0);
+                assert!(denied > 0, "fixture did not take the local DFS fallback");
+                limited = Some(counts);
+            } else {
+                assert!(shares > 0, "fixture did not steal a subtree");
+                assert_eq!(Some(counts), limited);
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn one_producer_reservation_drains_prior_root_before_reusing_slots() {
+        let roots = [fixture(), fixture()];
+        let budget = ScanBudget::fixture(1, 1, 0);
+        for root in &roots {
+            let mut leaf = root.join("nested/child");
+            for _ in 2..MAX_DIRECTORY_HANDLES {
+                leaf.push("d");
+            }
+            fs::create_dir_all(&leaf).unwrap();
+            fs::write(leaf.join("deep"), [1u8; 1024]).unwrap();
+        }
+        let run = fixture_run(&roots[0]);
+        let seen = Mutex::new(HardlinkOwners::new());
+        traverse_roots(&run, &roots, &seen, budget.clone());
+        let (open, peak, limit, _) = budget.usage();
+        assert_eq!(open, 0);
+        assert!((MAX_DIRECTORY_HANDLES + 1..=limit).contains(&peak));
+        let snapshot = run.snapshot.lock().unwrap();
+        assert_eq!(snapshot.issue_count, 0);
+        assert_eq!(snapshot.logical_bytes, 2 * (16384 + 1024));
+        assert_eq!(snapshot.scanned_files, 4);
+        assert_eq!(
+            snapshot.scanned_directories,
+            2 * (MAX_DIRECTORY_HANDLES as u64 + 1)
+        );
+        for root in roots {
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn unretained_split_directory_still_merges_into_its_published_ancestor() {
+        let root = PathBuf::from("/fixture");
+        let top = root.join("top");
+        let deep = top.join("child/deep");
+        let mut p = Progress {
+            root,
+            ..Progress::default()
+        };
+        let ancestor = Arc::new(SplitParent::new(None));
+        let branch = Arc::new(SplitParent::new(Some(ancestor.clone())));
+        ancestor.reserve();
+        branch.reserve();
+        assert!(ancestor
+            .close(ClosedDirectory {
+                path: top.clone(),
+                totals: Totals {
+                    allocated: 8,
+                    logical: 1,
+                    files: 1,
+                    directories: 1,
+                    complete: true,
+                },
+                retained: true,
+            })
+            .is_none());
+        assert!(branch
+            .close(ClosedDirectory {
+                path: deep.clone(),
+                totals: Totals {
+                    allocated: 16,
+                    logical: 3,
+                    files: 2,
+                    directories: 2,
+                    complete: true,
+                },
+                retained: false,
+            })
+            .is_none());
+        assert!(p.completed.is_empty());
+        propagate_split(
+            Some(branch),
+            Totals {
+                allocated: 32,
+                logical: 5,
+                files: 3,
+                directories: 1,
+                complete: false,
+            },
+            &mut p,
+        );
+        assert!(!p.rows.contains_key(&deep));
+        assert_eq!(p.rows.len(), 1);
+        assert_eq!(p.completed.len(), 1);
+        for row in [&p.rows[&top], &p.completed[&string(&top)]] {
+            assert_eq!(
+                (
+                    row.allocated_bytes,
+                    row.logical_bytes,
+                    row.file_count,
+                    row.directory_count,
+                    row.complete,
+                ),
+                (56, 9, 6, 4, false)
+            );
+        }
+    }
+
+    #[test]
+    fn cancelled_shared_job_releases_closed_parent_without_double_counting() {
+        let root = fixture();
+        let run = fixture_run(&root);
+        let seen = Mutex::new(HardlinkOwners::new());
+        let mut jobs = Vec::new();
+        queue_root(&run, &root, &seen, 0, None, |job| {
+            jobs.push(job);
+            true
+        });
+        let mut job = jobs.pop().unwrap();
+        let parent = Arc::new(SplitParent::new(None));
+        let aggregator_path = root.join("aggregator");
+        parent.reserve();
+        assert!(parent
+            .close(ClosedDirectory {
+                path: aggregator_path.clone(),
+                totals: Totals {
+                    allocated: 32,
+                    logical: 20,
+                    files: 1,
+                    directories: 1,
+                    complete: true,
+                },
+                retained: true,
+            })
+            .is_none());
+        job.split_parent = Some(parent);
+        run.cancelled.store(true, Ordering::Relaxed);
+        scan_queued_subtree(&run, &job, &root, &seen, true);
+        let index = run.index.lock().unwrap();
+        let row = &index[&string(&aggregator_path)];
+        assert!(!row.complete);
+        assert_eq!(
+            (
+                row.allocated_bytes,
+                row.logical_bytes,
+                row.file_count,
+                row.directory_count
+            ),
+            (32, 20, 1, 1)
+        );
+        assert!(!index.contains_key(&string(&job.path)));
+        drop(index);
+        fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn protected_selected_root_is_rejected_before_existence_or_metadata_checks() {
@@ -6272,7 +8334,18 @@ mod tests {
                 b.issue_count
             )
         );
-        let result = serde_json::json!({"nativeMs":native_ms,"portableMs":portable_ms,"speedup":portable_ms/native_ms,"files":a.scanned_files,"directories":a.scanned_directories,"allocatedBytes":a.allocated_bytes,"logicalBytes":a.logical_bytes,"issueCount":a.issue_count,"includesSparseAndResourceFork":true,"metadataBatchBytes":65536});
+        let result = serde_json::json!({
+            "nativeMs": native_ms,
+            "portableMs": portable_ms,
+            "speedup": portable_ms / native_ms,
+            "files": a.scanned_files,
+            "directories": a.scanned_directories,
+            "allocatedBytes": a.allocated_bytes,
+            "logicalBytes": a.logical_bytes,
+            "issueCount": a.issue_count,
+            "includesSparseAndResourceFork": true,
+            "metadataBatchBytes": BULK_BUFFER_BYTES / 8 * 8,
+        });
         println!("{result}");
         if let Ok(path) = std::env::var("MACDISK_FIXTURE_BENCH_OUTPUT") {
             fs::write(path, serde_json::to_vec_pretty(&result).unwrap()).unwrap();
@@ -6295,22 +8368,39 @@ mod tests {
     #[test]
     fn application_bundle_appears_before_whole_scan_finishes() {
         let root = fixture();
-        let app = root.join("Applications/Demo.app");
+        let app = root.join("Applications/Nested/Demo.app");
         fs::create_dir_all(&app).unwrap();
         fs::write(app.join("demo"), [1u8; 4096]).unwrap();
         let run = fixture_run(&root);
         let mut p = Progress {
+            root: root.clone(),
             user_applications: Some(root.join("Applications")),
             row_bytes: MAX_SHALLOW_BYTES,
             ..Progress::default()
         };
-        let mut row = new_entry(&app, true);
-        row.allocated_bytes = 4096;
-        fold_directory(
-            &app,
-            &root,
-            &mut HashMap::from([(app.clone(), row)]),
-            &mut HashSet::new(),
+        emit_directory(
+            ClosedDirectory {
+                path: app.join("Contents/Helpers/Worker.app"),
+                totals: Totals {
+                    allocated: 1024,
+                    ..Totals::default()
+                },
+                retained: false,
+            },
+            &mut p,
+        );
+        assert!(p.rows.is_empty());
+        assert!(p.completed.is_empty());
+        assert!(p.app_candidates.is_empty());
+        emit_directory(
+            ClosedDirectory {
+                path: app.clone(),
+                totals: Totals {
+                    allocated: 4096,
+                    ..Totals::default()
+                },
+                retained: false,
+            },
             &mut p,
         );
         flush(&run, &mut p);
@@ -6543,8 +8633,11 @@ mod tests {
             .any(|row| row.path == string(&direct)));
         // Exercise the durable format and cache->Run cloning, with the source
         // filesystem gone: historical comparison must never read it again.
-        let before: Cache = serde_json::from_slice(&serde_json::to_vec(&before).unwrap()).unwrap();
-        let after: Cache = serde_json::from_slice(&serde_json::to_vec(&after).unwrap()).unwrap();
+        let before =
+            decode_cache_bytes(&bounded_cache_bytes(&before, MAX_CACHE_FILE_BYTES).unwrap())
+                .unwrap();
+        let after = decode_cache_bytes(&bounded_cache_bytes(&after, MAX_CACHE_FILE_BYTES).unwrap())
+            .unwrap();
         let restored = run_from_cache(after.clone(), true);
         assert_eq!(
             restored.file_details.lock().unwrap().rows.len(),
@@ -6608,14 +8701,24 @@ mod tests {
         assert!(!result.entries.iter().any(|row| row.kind == "file"));
         // Publication pressure discards optional detail before directories.
         let mut pressured = after.clone();
+        assert!(!pressured.file_details.rows.is_empty());
         pressured.file_details.bytes = 0;
-        let without_detail = Cache {
+        let mut without_detail = Cache {
             file_details: FileDetails::default(),
             ..after.clone()
         };
-        let limit = serde_json::to_vec(&without_detail).unwrap().len() as u64;
+        let compact_size = bounded_cache_bytes(&without_detail, MAX_CACHE_FILE_BYTES)
+            .unwrap()
+            .len();
+        let projected_size = cache_bytes(&mut without_detail, MAX_CACHE_FILE_BYTES)
+            .unwrap()
+            .len();
+        // An empty projection can be smaller than the compact header, which
+        // identifies the missing projection separately from the index seal.
+        let limit = compact_size.min(projected_size) as u64;
         let original_directories = pressured.index.len();
-        assert!(cache_bytes(&mut pressured, limit).is_some());
+        let bytes = cache_bytes(&mut pressured, limit).unwrap();
+        assert_eq!(bytes.len() as u64, limit);
         assert!(pressured.file_details.rows.is_empty());
         assert_eq!(pressured.index.len(), original_directories);
         assert_eq!(pressured.index_complete, after.index_complete);
@@ -7219,13 +9322,32 @@ mod tests {
         let mut snapshot = run.snapshot.lock().unwrap().clone();
         snapshot.treemap_entries.clear();
         Cache {
-            version: CACHE_VERSION,
+            version: LEGACY_CACHE_VERSION,
             key: key.into(),
             snapshot,
             index: run.index.lock().unwrap().clone(),
             index_complete: run.index_complete.load(Ordering::Relaxed),
             file_details: run.file_details.lock().unwrap().clone(),
         }
+    }
+    fn lazy_index_state(run: &Run) -> LazyIndexState {
+        *run.lazy_index.as_ref().unwrap().state.lock().unwrap()
+    }
+
+    fn unsealed_v4_header(bytes: &[u8]) -> Vec<u8> {
+        let header_end = 12 + u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+        let mut header: serde_json::Value = serde_json::from_slice(&bytes[12..header_end]).unwrap();
+        let fields = header.as_object_mut().unwrap();
+        assert!(fields.remove("navigation_index_seal").is_some());
+        assert!(fields.remove("navigation_projection_omitted").is_some());
+        let header = serde_json::to_vec(&header).unwrap();
+        [
+            &bytes[..8],
+            &(header.len() as u32).to_le_bytes(),
+            &header,
+            &bytes[header_end..],
+        ]
+        .concat()
     }
     fn unique_id(run: &Run, suffix: &str) -> String {
         let mut s = run.snapshot.lock().unwrap();
@@ -7811,8 +9933,18 @@ mod tests {
                 .status,
             "ready"
         );
-        // A corrupt multi-MiB file is read once per identity, not on every menu poll.
-        fs::write(&current, vec![b' '; 2 * 1024 * 1024]).unwrap();
+        // Corrupt and repair the same-size, multi-MiB file on the same inode.
+        // Padding past the last section is invalid in CUBC, so put the test
+        // padding in an uninterpreted detail string instead.
+        let mut repair_value = decode_cache_bytes(&fs::read(&backup).unwrap()).unwrap();
+        repair_value
+            .file_details
+            .rows
+            .insert("x".repeat(2 * 1024 * 1024), (0, 0));
+        let repaired = bounded_cache_bytes(&repair_value, MAX_CACHE_FILE_BYTES).unwrap();
+        let mut corrupt = repaired.clone();
+        corrupt[4] = 0;
+        fs::write(&current, corrupt).unwrap();
         history::reset_memory();
         assert!(list_disk_scan_history(latest.clone())
             .unwrap()
@@ -7827,8 +9959,6 @@ mod tests {
         }
         assert_eq!(reads, history::header_reads());
         // Same-inode repair changes mtime and retries a negative cached header.
-        let mut repaired = fs::read(&backup).unwrap();
-        repaired.resize(2 * 1024 * 1024, b' ');
         fs::write(&current, repaired).unwrap();
         assert_eq!(
             list_disk_scan_history(latest.clone())
@@ -7956,10 +10086,11 @@ mod tests {
             let run = fixture_run(&root);
             assert!(run.recorder.lock().unwrap().is_none());
             let seen = Mutex::new(HardlinkOwners::new());
-            let (sender, receiver) = std::sync::mpsc::sync_channel(QUEUED_JOBS);
-            queue_root(&run, &root, &seen, &sender, 0);
-            drop(sender);
-            let mut jobs: Vec<_> = receiver.into_iter().collect();
+            let mut jobs = Vec::new();
+            queue_root(&run, &root, &seen, 0, None, |job| {
+                jobs.push(job);
+                true
+            });
             jobs.sort_by(|a, b| a.path.cmp(&b.path));
             if reverse {
                 jobs.reverse();
@@ -8297,11 +10428,11 @@ mod tests {
             // real directory successfully; the producer's verified helper fails
             // deterministically before any root counters or layer can publish.
             assert!(DirectoryFrame::open(&root, native).is_ok());
-            let error = DirectoryFrame::open_verified(&root, native, &expected)
+            let error = DirectoryFrame::open_verified(&root, native, &expected, None)
                 .err()
                 .unwrap();
             assert!(error.to_string().contains("identity changed"));
-            assert!(DirectoryFrame::open_verified(&original, native, &expected).is_ok());
+            assert!(DirectoryFrame::open_verified(&original, native, &expected, None).is_ok());
             fs::remove_dir_all(root).unwrap();
             fs::remove_dir_all(original).unwrap();
         }
@@ -8318,10 +10449,11 @@ mod tests {
             let original = root.with_extension("anchored-original");
             let run = fixture_run(&root);
             let seen = Mutex::new(HardlinkOwners::new());
-            let (sender, receiver) = std::sync::mpsc::sync_channel(QUEUED_JOBS);
-            queue_root(&run, &root, &seen, &sender, 0);
-            drop(sender);
-            let jobs: Vec<_> = receiver.into_iter().collect();
+            let mut jobs = Vec::new();
+            queue_root(&run, &root, &seen, 0, None, |job| {
+                jobs.push(job);
+                true
+            });
             assert_eq!(jobs.len(), 1);
             // Jobs pin only the original root FD. No worker has opened or
             // pre-enumerated a child before this deterministic replacement.
@@ -8355,10 +10487,11 @@ mod tests {
                 let outside = fixture();
                 let run = fixture_run(&root);
                 let seen = Mutex::new(HardlinkOwners::new());
-                let (sender, receiver) = std::sync::mpsc::sync_channel(QUEUED_JOBS);
-                queue_root(&run, &root, &seen, &sender, 0);
-                drop(sender);
-                let jobs: Vec<_> = receiver.into_iter().collect();
+                let mut jobs = Vec::new();
+                queue_root(&run, &root, &seen, 0, None, |job| {
+                    jobs.push(job);
+                    true
+                });
                 fs::rename(root.join("nested"), root.join("original-nested")).unwrap();
                 if link {
                     symlink(outside.join("nested"), root.join("nested")).unwrap();
@@ -8512,6 +10645,207 @@ mod tests {
         registry().lock().unwrap().runs.remove(&id);
         fs::remove_file(db).unwrap();
     }
+
+    #[test]
+    fn projected_deep_view_uses_sqlite_without_loading_omitted_resident_rows() {
+        let _guard = CACHE_TEST_LOCK.lock().unwrap();
+        let root = fixture();
+        let branch = root.join("nested/child/third");
+        let candidates: Vec<_> = (0..8)
+            .map(|id| branch.join(format!("selected-{id}")))
+            .collect();
+        let excluded = branch.join("recorded-exclusion");
+        fs::create_dir_all(&excluded).unwrap();
+        for target in &candidates {
+            fs::create_dir_all(target.join("a/b")).unwrap();
+            fs::write(target.join("a/b/treemap-sample"), vec![3u8; 24_576]).unwrap();
+            fs::write(target.join("direct-sample"), vec![6u8; 8192]).unwrap();
+        }
+        let run = fixture_run(&root);
+        let id = unique_id(&run, "projected-sqlite-view");
+        let roots = vec![root.clone()];
+        let key = cache_key(&roots, true);
+        let path = cache_file(&key).unwrap();
+        let db = path.with_extension("index.sqlite");
+        let mut session = incremental::Session::begin_audit(
+            &db,
+            &format!("{INDEX_POLICY_VERSION}\n{key}"),
+            &roots,
+            true,
+            128 * MIB,
+            false,
+        )
+        .unwrap();
+        *run.recorder.lock().unwrap() = Some(session.recorder());
+        scan_roots(run.clone(), roots);
+        *run.recorder.lock().unwrap() = None;
+        assert!(session
+            .finish_audit(&run)
+            .unwrap()
+            .unwrap()
+            .persistence_error
+            .is_none());
+        drop(session);
+        let mut cache = cache_value(&key, &run);
+        let excluded_request = string(&excluded);
+        for target in &candidates {
+            let request = string(target);
+            assert!(cache.index.remove(&request).is_some());
+            assert!(!cache.snapshot.entries.iter().any(|row| row.path == request));
+        }
+        assert!(cache.index.remove(&excluded_request).is_some());
+        cache.index_complete = false;
+        issue(
+            &mut cache.snapshot,
+            &excluded,
+            "unreadable",
+            "fixture exclusion".into(),
+        );
+        let data = cache_bytes(&mut cache, MAX_CACHE_FILE_BYTES).unwrap();
+        let header_end = 12 + u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
+        let with_header = |edit: fn(&mut serde_json::Value)| {
+            let mut header = serde_json::from_slice(&data[12..header_end]).unwrap();
+            edit(&mut header);
+            let bytes = serde_json::to_vec(&header).unwrap();
+            [
+                &data[..8],
+                &(bytes.len() as u32).to_le_bytes(),
+                &bytes,
+                &data[header_end..],
+            ]
+            .concat()
+        };
+        let reopen = |input: &[u8]| {
+            fs::write(&path, input).unwrap();
+            let run =
+                run_from_reopened_cache(read_reopened_cache_at(&path, &key, false).unwrap(), true);
+            assert_eq!(lazy_index_state(&run), LazyIndexState::Pending);
+            registry()
+                .lock()
+                .unwrap()
+                .runs
+                .insert(id.clone(), run.clone());
+            run
+        };
+        // No live source paths are used. The old projected header has the
+        // same CUBC rows and SQLite store but no negative lookup proof.
+        fs::remove_dir_all(&root).unwrap();
+        let probe = reopen(&data);
+        let target = candidates
+            .iter()
+            .find(|target| lazy_snapshot_must_fall_back(&probe, target).unwrap())
+            .expect("an omitted target with a negative membership proof");
+        let request = string(target);
+        let sampled_file = target.join("a/b/treemap-sample");
+        let direct_file = target.join("direct-sample");
+        let old_data = with_header(|header| {
+            header
+                .as_object_mut()
+                .unwrap()
+                .remove("navigation_absence_v1");
+        });
+        let old = reopen(&old_data);
+        let expected = get_disk_scan_view(id.clone(), request.clone()).unwrap();
+        assert_eq!(lazy_index_state(&old), LazyIndexState::Loaded);
+        assert!(old.index.lock().unwrap().adjacency.get().is_some());
+        assert!(expected.view_detail_complete && expected.cache_hit);
+        assert!(expected
+            .entries
+            .iter()
+            .any(|row| row.path == string(&direct_file)));
+        assert!(expected
+            .treemap_entries
+            .iter()
+            .any(|row| row.path == string(&sampled_file)));
+
+        let reopened = reopen(&data);
+        assert!(get_disk_scan_view(id.clone(), string(&root.join("nested/../outside"))).is_err());
+        assert!(get_disk_scan_view(id.clone(), "/outside-source".into()).is_err());
+        let actual = get_disk_scan_view(id.clone(), request.clone()).unwrap();
+        assert_eq!(lazy_index_state(&reopened), LazyIndexState::Pending);
+        assert!(reopened.index.lock().unwrap().is_empty());
+        assert!(reopened.index.lock().unwrap().adjacency.get().is_none());
+        let comparable = |mut view: DiskScan| {
+            view.cache_age_ms = 0;
+            assert!(view
+                .entries
+                .windows(2)
+                .all(|rows| rows[0].allocated_bytes >= rows[1].allocated_bytes));
+            // HashMap iteration does not define the order of allocation ties.
+            view.entries.sort_by(|a, b| {
+                b.allocated_bytes
+                    .cmp(&a.allocated_bytes)
+                    .then(a.path.cmp(&b.path))
+            });
+            serde_json::to_value(view).unwrap()
+        };
+        assert_eq!(comparable(actual), comparable(expected.clone()));
+
+        // A retained/shallow summary (with a valid SQLite store available)
+        // still takes the resident path, rather than letting SQLite fill in
+        // omitted optional display rows.
+        let reopened = reopen(&data);
+        let resident = get_disk_scan_view(id.clone(), string(&root)).unwrap();
+        assert!(resident.view_detail_complete);
+        assert_eq!(lazy_index_state(&reopened), LazyIndexState::Loaded);
+
+        // Even when the packed rows already fail their checksum, a valid
+        // indexed fallback remains available without touching that table.
+        let mut corrupt_packed = data.clone();
+        corrupt_packed[header_end + 4..header_end + 8].fill(0xff);
+        let reopened = reopen(&corrupt_packed);
+        let actual = get_disk_scan_view(id.clone(), request.clone()).unwrap();
+        assert_eq!(comparable(actual), comparable(expected.clone()));
+        assert_eq!(lazy_index_state(&reopened), LazyIndexState::Pending);
+        let view = get_disk_scan_view(id.clone(), string(&root)).unwrap();
+        assert_eq!(lazy_index_state(&reopened), LazyIndexState::Invalid);
+        assert!(view.cache_hit);
+
+        // A recorded exclusion is not "not-indexed" and still wins over
+        // SQLite even if it contains a directory at that path.
+        let reopened = reopen(&data);
+        assert_eq!(
+            get_disk_scan_view(id.clone(), excluded_request).unwrap_err(),
+            "unreadable: fixture exclusion"
+        );
+        assert_eq!(lazy_index_state(&reopened), LazyIndexState::Loaded);
+
+        // Corrupting only the optional proof preserves the old lazy load
+        // followed by the existing SQLite fallback.
+        let corrupt_proof = with_header(|header| {
+            let encoded = header["navigation_absence_v1"].as_str().unwrap();
+            let replace = if encoded.starts_with('0') { "1" } else { "0" };
+            header["navigation_absence_v1"] = format!("{replace}{}", &encoded[1..]).into();
+        });
+        let reopened = reopen(&corrupt_proof);
+        let actual = get_disk_scan_view(id.clone(), request.clone()).unwrap();
+        assert_eq!(comparable(actual), comparable(expected));
+        assert_eq!(lazy_index_state(&reopened), LazyIndexState::Loaded);
+
+        // An incompatible generation and an absent database both retain
+        // the previously observable resident fallback.
+        let connection = rusqlite::Connection::open(&db).unwrap();
+        connection
+            .execute(
+                "UPDATE metadata SET value='different-generation' WHERE key='generation'",
+                [],
+            )
+            .unwrap();
+        drop(connection);
+        for no_database in [false, true] {
+            if no_database {
+                fs::remove_file(&db).unwrap();
+            }
+            let reopened = reopen(&data);
+            assert!(get_disk_scan_view(id.clone(), request.clone())
+                .unwrap_err()
+                .starts_with("not-indexed:"));
+            assert_eq!(lazy_index_state(&reopened), LazyIndexState::Loaded);
+        }
+        registry().lock().unwrap().runs.remove(&id);
+        fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn cache_tiers_retain_different_amounts_of_the_same_deep_working_set() {
         let root = Path::new("/tier-fixture");
@@ -9141,14 +11475,21 @@ mod tests {
         scan_roots(run.clone(), vec![root.clone()]);
         let key = cache_key(std::slice::from_ref(&root), true);
         let mut value = cache_value(&key, &run);
-        let shallow_bytes = serde_json::to_vec(&Cache {
-            index: HashMap::new(),
-            index_complete: false,
-            ..value.clone()
-        })
-        .unwrap()
-        .len() as u64;
-        let limit = shallow_bytes + 128;
+        let mut shallow = value.clone();
+        shallow.index.clear();
+        shallow.index_complete = false;
+        shallow.file_details = FileDetails::default();
+        shallow.snapshot.view_detail_complete = false;
+        let shallow_bytes = bounded_cache_bytes(&shallow, MAX_CACHE_FILE_BYTES)
+            .unwrap()
+            .len();
+        let root_path = string(&root);
+        let limit = (shallow_bytes
+            + cache_codec::index_row_len(
+                &root_path,
+                &value.index[&root_path],
+                cache_codec::root_prefix(&value.snapshot.roots),
+            )) as u64;
         let data = cache_bytes(&mut value, limit).unwrap();
         assert!(data.len() as u64 <= limit);
         assert!(value.index.contains_key(&string(&root)));
@@ -9159,6 +11500,402 @@ mod tests {
         assert_eq!(value.snapshot.scanned_files, 1);
         assert_eq!(value.snapshot.logical_bytes, 16384);
         assert!(cache_bytes(&mut value, 1).is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn binary_cache_reopens_without_file_details_and_preserves_exact_entry_values() {
+        let root = fixture();
+        let key = cache_key(std::slice::from_ref(&root), true);
+        let run = fixture_run(&root);
+        scan_roots(run.clone(), vec![root.clone()]);
+        let mut value = cache_value(&key, &run);
+        for path in [
+            "/",
+            "relative",
+            "/some//odd/./bundle.app/",
+            "/with-🗂️/name",
+            "/dot/.app",
+            "/dot/..app",
+            "/dot/..",
+            "",
+        ] {
+            value
+                .index
+                .insert(path.into(), new_entry(Path::new(path), true));
+        }
+        value.index.insert(
+            "intentionally-distinct-key".into(),
+            DiskEntry {
+                path: "/row/path".into(),
+                name: "a label\nwith whitespace".into(),
+                parent_path: "/custom/parent\0".into(),
+                kind: "non-directory-test-kind".into(),
+                allocated_bytes: u64::MAX,
+                logical_bytes: 1 << 63,
+                file_count: 127,
+                directory_count: 128,
+                complete: true,
+            },
+        );
+        value
+            .file_details
+            .rows
+            .insert("/🧪/test".into(), (0, u64::MAX));
+        let data = bounded_cache_bytes(&value, MAX_CACHE_FILE_BYTES).unwrap();
+        assert_eq!(&data[..8], b"CUBC\x04\x00\x00\x00");
+        let decoded = decode_cache_bytes(&data).unwrap();
+        assert_eq!(decoded.version, CACHE_VERSION);
+        assert_eq!(decoded.key, value.key);
+        assert_eq!(decoded.index_complete, value.index_complete);
+        assert_eq!(
+            serde_json::to_value(&decoded.snapshot).unwrap(),
+            serde_json::to_value(&value.snapshot).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(&decoded.index).unwrap(),
+            serde_json::to_value(&value.index).unwrap()
+        );
+        assert_eq!(decoded.file_details.rows, value.file_details.rows);
+        let path = root.join("binary-cache.json");
+        fs::write(&path, &data).unwrap();
+        let reopen = read_cache_view_at(&path, &key, false, false).unwrap();
+        assert!(reopen.file_details.rows.is_empty());
+        let restored = run_from_cache(reopen, true);
+        assert!(restored.file_details_full.load(Ordering::Relaxed));
+        assert!(restored.file_details.lock().unwrap().rows.is_empty());
+        assert_eq!(
+            read_cache_at(&path, &key, false).unwrap().file_details.rows,
+            value.file_details.rows
+        );
+        assert!(read_cache_at(&path, "different scope", false).is_none());
+        let legacy = serde_json::to_vec(&value).unwrap();
+        assert_eq!(
+            decode_cache_bytes(&legacy).unwrap().version,
+            LEGACY_CACHE_VERSION
+        );
+        fs::write(&path, legacy).unwrap();
+        assert_eq!(
+            read_cache_view_at(&path, &key, false, false)
+                .unwrap()
+                .file_details
+                .rows,
+            value.file_details.rows
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn binary_cache_header_and_reopen_do_not_decode_detail_payload() {
+        let root = fixture();
+        let key = cache_key(std::slice::from_ref(&root), true);
+        let run = fixture_run(&root);
+        scan_roots(run.clone(), vec![root.clone()]);
+        let mut data = bounded_cache_bytes(&cache_value(&key, &run), MAX_CACHE_FILE_BYTES).unwrap();
+        let header_end = 12 + u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
+        let index_start = header_end + 4;
+        let index_end = index_start
+            + u32::from_le_bytes(data[header_end..index_start].try_into().unwrap()) as usize;
+        let details_start = index_end + 4;
+        assert!(decode_cache_bytes(&data[..data.len() - 1]).is_none());
+        let mut trailing = data.clone();
+        trailing.push(0);
+        assert!(decode_cache_bytes(&trailing).is_none());
+        let mut unrecognized_version = data.clone();
+        unrecognized_version[4] = 5;
+        assert!(decode_cache_bytes(&unrecognized_version).is_none());
+        let mut malformed_index = data.clone();
+        malformed_index[index_start..index_start + 4].fill(0xff);
+        assert!(decode_cache_bytes(&malformed_index).is_none());
+        data[details_start..details_start + 4].fill(0xff);
+        assert!(decode_cache_bytes(&data).is_none());
+        let path = root.join("binary-cache.json");
+        fs::write(&path, &data).unwrap();
+        let (version, header) = cache_codec::read_header::<serde_json::Value>(&path).unwrap();
+        assert_eq!(version, CACHE_VERSION);
+        assert_eq!(header["key"], key);
+        assert!(read_cache_view_at(&path, &key, false, false).is_some());
+        assert!(read_cache_at(&path, &key, false).is_none());
+        fs::write(&path, &malformed_index).unwrap();
+        assert!(cache_codec::read_header::<serde_json::Value>(&path).is_some());
+        assert!(read_cache_view_at(&path, &key, false, false).is_none());
+        fs::write(&path, &data[..data.len() - 1]).unwrap();
+        assert!(cache_codec::read_header::<serde_json::Value>(&path).is_none());
+        assert!(read_cache_view_at(&path, &key, false, false).is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn projected_reopen_defers_directory_rows_and_adjacency_until_first_view() {
+        let root = fixture();
+        let third = root.join("nested/child/third");
+        fs::create_dir_all(third.join("fourth")).unwrap();
+        fs::write(third.join("payload"), [7u8; 8192]).unwrap();
+        let key = cache_key(std::slice::from_ref(&root), true);
+        let run = fixture_run(&root);
+        scan_roots(run.clone(), vec![root.clone()]);
+        let mut value = cache_value(&key, &run);
+        let relative = string(&root.join("nested/child"));
+        let old = run_from_cache(value.clone(), true);
+        assert!(old.index.lock().unwrap().adjacency.get().is_none());
+
+        let mut data = cache_bytes(&mut value, MAX_CACHE_FILE_BYTES).unwrap();
+        let header_end = 12 + u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
+        let index_end = header_end
+            + 4
+            + u32::from_le_bytes(data[header_end..header_end + 4].try_into().unwrap()) as usize;
+        // Reopening or navigating reads no historical details, unlike comparison.
+        data[index_end + 4..index_end + 8].fill(0xff);
+        let path = root.join("test-reopen.json");
+        fs::write(&path, data).unwrap();
+        let reopened = read_reopened_cache_at(&path, &key, false).unwrap();
+        assert!(reopened.value.index.is_empty());
+        let reopened = run_from_reopened_cache(reopened, true);
+        assert_eq!(lazy_index_state(&reopened), LazyIndexState::Pending);
+        {
+            let index = reopened.index.lock().unwrap();
+            assert!(index.is_empty());
+            assert!(index.adjacency.get().is_none());
+        }
+        {
+            let source = reopened.snapshot.lock().unwrap();
+            assert!(source
+                .treemap_entries
+                .iter()
+                .any(|row| row.path == string(&third)));
+            assert_eq!(
+                serde_json::to_value(&source.treemap_entries).unwrap(),
+                serde_json::to_value(&old.snapshot.lock().unwrap().treemap_entries).unwrap()
+            );
+        }
+        assert!(read_cache_at(&path, &key, false).is_none());
+        touch_cache(&path);
+        let view = snapshot_view(&reopened, &relative).unwrap();
+        let expected = snapshot_view(&old, &relative).unwrap();
+        assert_eq!(view.view_detail_complete, expected.view_detail_complete);
+        assert_eq!(view.allocated_bytes, expected.allocated_bytes);
+        let entries_by_path = |mut entries: Vec<DiskEntry>| {
+            entries.sort_unstable_by(|left, right| left.path.cmp(&right.path));
+            serde_json::to_value(entries).unwrap()
+        };
+        assert_eq!(
+            entries_by_path(view.entries),
+            entries_by_path(expected.entries)
+        );
+        assert_eq!(
+            serde_json::to_value(&view.treemap_entries).unwrap(),
+            serde_json::to_value(&expected.treemap_entries).unwrap()
+        );
+        assert_eq!(lazy_index_state(&reopened), LazyIndexState::Loaded);
+        assert!(reopened.index.lock().unwrap().adjacency.get().is_some());
+        fs::remove_file(path).unwrap();
+        // Once loaded, measured rows remain available independently of eviction.
+        assert!(
+            snapshot_view(&reopened, &relative)
+                .unwrap()
+                .view_detail_complete
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn projected_reopen_retries_after_transient_storage_failure() {
+        let root = fixture();
+        let key = cache_key(std::slice::from_ref(&root), true);
+        let run = fixture_run(&root);
+        scan_roots(run.clone(), vec![root.clone()]);
+        let mut value = cache_value(&key, &run);
+        let data = cache_bytes(&mut value, MAX_CACHE_FILE_BYTES).unwrap();
+        let path = root.join("retry-reopen.json");
+        fs::write(&path, data).unwrap();
+        let reopened =
+            run_from_reopened_cache(read_reopened_cache_at(&path, &key, false).unwrap(), true);
+
+        assert_eq!(lazy_index_state(&reopened), LazyIndexState::Pending);
+        assert!(!ensure_resident_index_with_storage(&reopened, || {
+            Err("Cache storage is busy in another process".into())
+        }));
+        assert_eq!(lazy_index_state(&reopened), LazyIndexState::Pending);
+        assert!(reopened.index.lock().unwrap().is_empty());
+
+        let view = snapshot_view(&reopened, &string(&root.join("nested/child"))).unwrap();
+        assert!(view.view_detail_complete);
+        assert_eq!(lazy_index_state(&reopened), LazyIndexState::Loaded);
+        assert!(!reopened.index.lock().unwrap().is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn projected_reopen_fails_closed_on_eviction_mutation_or_corruption() {
+        use std::io::{Seek, SeekFrom, Write};
+        let root = fixture();
+        let key = cache_key(std::slice::from_ref(&root), true);
+        let run = fixture_run(&root);
+        scan_roots(run.clone(), vec![root.clone()]);
+        let mut value = cache_value(&key, &run);
+        let data = cache_bytes(&mut value, MAX_CACHE_FILE_BYTES).unwrap();
+        let path = root.join("test-reopen.json");
+        let header_end = 12 + u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
+        let index_end = header_end
+            + 4
+            + u32::from_le_bytes(data[header_end..header_end + 4].try_into().unwrap()) as usize;
+        for operation in [
+            "evict",
+            "replace",
+            "modify-in-place",
+            "corrupt-index",
+            "valid-index-with-wrong-seal",
+        ] {
+            let mut input = data.clone();
+            if operation == "corrupt-index" {
+                input[header_end + 4..header_end + 8].fill(0xff);
+            }
+            fs::write(&path, input).unwrap();
+            let reopened =
+                run_from_reopened_cache(read_reopened_cache_at(&path, &key, false).unwrap(), true);
+            match operation {
+                "evict" => fs::remove_file(&path).unwrap(),
+                "replace" => {
+                    let successor = path.with_extension("new");
+                    fs::write(&successor, &data).unwrap();
+                    fs::rename(successor, &path).unwrap();
+                }
+                "modify-in-place" => {
+                    let mut file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+                    let original_mtime = file.metadata().unwrap().modified().unwrap();
+                    file.seek(SeekFrom::End(-1)).unwrap();
+                    file.write_all(&[data[data.len() - 1] ^ 1]).unwrap();
+                    file.set_modified(original_mtime).unwrap();
+                }
+                "corrupt-index" => {}
+                "valid-index-with-wrong-seal" => {
+                    let mut file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+                    file.seek(SeekFrom::Start((index_end - 1) as u64)).unwrap();
+                    // Flip the last row's directory count without changing
+                    // the varint width or its structural validity.
+                    file.write_all(&[data[index_end - 1] ^ 1]).unwrap();
+                    touch_cache(&path);
+                }
+                _ => unreachable!(),
+            }
+            assert!(!ensure_resident_index(&reopened), "{operation}");
+            assert_eq!(lazy_index_state(&reopened), LazyIndexState::Invalid);
+            assert!(
+                !snapshot_view(&reopened, &string(&root))
+                    .unwrap()
+                    .view_detail_complete
+            );
+            assert!(reopened.index.lock().unwrap().is_empty());
+            fs::write(&path, &data).unwrap();
+            assert!(
+                !ensure_resident_index_with_storage(&reopened, || {
+                    panic!("{operation} must not acquire storage again");
+                }),
+                "{operation} must not retry"
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn compact_v4_rebuilds_projection_and_rejects_valid_but_corrupt_index_rows() {
+        let root = fixture();
+        let third = root.join("nested/child/third");
+        fs::create_dir_all(&third).unwrap();
+        fs::write(third.join("payload"), [3u8; 8192]).unwrap();
+        let key = cache_key(std::slice::from_ref(&root), true);
+        let run = fixture_run(&root);
+        scan_roots(run.clone(), vec![root.clone()]);
+        let mut value = cache_value(&key, &run);
+        let expected_projection =
+            treemap_projection(&value.snapshot, &value.index, &value.snapshot.entries);
+        let expected_index = serde_json::to_value(&value.index).unwrap();
+        let expected_details = value.file_details.rows.clone();
+        assert!(expected_projection
+            .iter()
+            .any(|row| row.path == string(&third)));
+        let budget = bounded_cache_bytes(&value, MAX_CACHE_FILE_BYTES)
+            .unwrap()
+            .len();
+        let data = cache_bytes(&mut value, budget as u64).unwrap();
+        assert_eq!(data.len(), budget);
+        let path = root.join("compact-cache.json");
+        fs::write(&path, &data).unwrap();
+        let (_, header) = cache_codec::read_header::<serde_json::Value>(&path).unwrap();
+        assert_eq!(header["navigation_projection_omitted"], true);
+        assert_eq!(header["navigation_index_seal"].as_str().unwrap().len(), 16);
+        assert!(header["snapshot"].get("treemapEntries").is_none());
+        let reopened = read_reopened_cache_at(&path, &key, false).unwrap();
+        assert!(reopened.locator.is_none());
+        let decoded = read_cache_at(&path, &key, false).unwrap();
+        assert_eq!(decoded.file_details.rows, expected_details);
+        assert_eq!(
+            serde_json::to_value(&decoded.index).unwrap(),
+            expected_index
+        );
+        let restored = run_from_reopened_cache(reopened, true);
+        assert_eq!(
+            serde_json::to_value(&restored.snapshot.lock().unwrap().treemap_entries).unwrap(),
+            serde_json::to_value(expected_projection).unwrap()
+        );
+
+        let mut corrupted = data;
+        let header_end = 12 + u32::from_le_bytes(corrupted[8..12].try_into().unwrap()) as usize;
+        let index_end = header_end
+            + 4
+            + u32::from_le_bytes(corrupted[header_end..header_end + 4].try_into().unwrap())
+                as usize;
+        // The last counter remains a structurally valid varint. Only the
+        // seal distinguishes this index from valid compact rows.
+        corrupted[index_end - 1] ^= 1;
+        assert!(decode_cache_bytes(&unsealed_v4_header(&corrupted)).is_some());
+        assert!(decode_cache_bytes(&corrupted).is_none());
+        fs::write(&path, &corrupted).unwrap();
+        assert!(read_cache_at(&path, &key, false).is_none());
+        assert!(read_reopened_cache_at(&path, &key, false).is_none());
+        let field = b"\"navigation_index_seal\"";
+        let start = corrupted[..header_end]
+            .windows(field.len())
+            .position(|bytes| bytes == field)
+            .unwrap();
+        corrupted[start + 1] = b'x';
+        assert!(decode_cache_bytes(&corrupted).is_none());
+        fs::write(&path, &corrupted).unwrap();
+        assert!(read_reopened_cache_at(&path, &key, false).is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unprojected_v4_and_v3_use_the_compatible_eager_index_path() {
+        let root = fixture();
+        let key = cache_key(std::slice::from_ref(&root), true);
+        let run = fixture_run(&root);
+        scan_roots(run.clone(), vec![root.clone()]);
+        let mut value = cache_value(&key, &run);
+        let old_v4 =
+            unsealed_v4_header(&bounded_cache_bytes(&value, MAX_CACHE_FILE_BYTES).unwrap());
+        let projected_empty = cache_codec::encode(&value, MAX_CACHE_FILE_BYTES, true).unwrap();
+        value.version = LEGACY_CACHE_VERSION;
+        let legacy = serde_json::to_vec(&value).unwrap();
+        let path = root.join("test-reopen.json");
+        for bytes in [old_v4, legacy] {
+            fs::write(&path, bytes).unwrap();
+            let reopened = read_reopened_cache_at(&path, &key, false).unwrap();
+            assert!(reopened.locator.is_none());
+            assert!(!reopened.value.index.is_empty());
+            let reopened = run_from_reopened_cache(reopened, true);
+            assert!(reopened.index.lock().unwrap().adjacency.get().is_none());
+            assert!(
+                snapshot_view(&reopened, &string(&root))
+                    .unwrap()
+                    .view_detail_complete
+            );
+        }
+        // Older sealed headers could legitimately have an empty projection.
+        // Keep that case lazy instead of conflating it with compaction.
+        fs::write(&path, projected_empty).unwrap();
+        let reopened = read_reopened_cache_at(&path, &key, false).unwrap();
+        assert!(reopened.value.snapshot.treemap_entries.is_empty());
+        assert!(reopened.locator.is_some());
         fs::remove_dir_all(root).unwrap();
     }
     #[test]
@@ -9352,7 +12089,7 @@ mod tests {
         let data = cache_bytes(&mut value, MAX_CACHE_FILE_BYTES).unwrap();
         let serialize_ms = started.elapsed().as_secs_f64() * 1000.0;
         let started = Instant::now();
-        let decoded: Cache = serde_json::from_slice(&data).unwrap();
+        let decoded = decode_cache_bytes(&data).unwrap();
         let deserialize_ms = started.elapsed().as_secs_f64() * 1000.0;
         assert_eq!(decoded.index.len(), MAX_INDEX_DIRECTORIES);
         println!(
@@ -9475,14 +12212,20 @@ mod tests {
             root: root.clone(),
             ..Progress::default()
         };
-        let mut active = HashMap::new();
         for n in 0..50_001 {
             let path = root.join(format!("{n:06}-{}", "x".repeat(220)));
-            let mut row = new_entry(&path, true);
-            row.allocated_bytes = 4096;
-            row.directory_count = 1;
-            active.insert(path.clone(), row);
-            fold_directory(&path, &root, &mut active, &mut HashSet::new(), &mut p);
+            emit_directory(
+                ClosedDirectory {
+                    path,
+                    totals: Totals {
+                        allocated: 4096,
+                        directories: 1,
+                        ..Totals::default()
+                    },
+                    retained: false,
+                },
+                &mut p,
+            );
         }
         assert!(p.rows.len() <= MAX_SHALLOW_DIRECTORY_ROWS);
         assert!(p.row_bytes <= MAX_SHALLOW_BYTES);

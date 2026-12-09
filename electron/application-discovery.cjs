@@ -5,8 +5,18 @@ const os = require('node:os');
 const path = require('node:path');
 const { execFile } = require('node:child_process');
 const { promisify } = require('node:util');
+const { readPlistFile } = require('./plist-reader.cjs');
 
 const run = promisify(execFile);
+const DISCOVERY_PLIST_KEYS = [
+  'CFBundleExecutable',
+  'CFBundlePackageType',
+  'CFBundleDisplayName',
+  'CFBundleName',
+  'CFBundleIdentifier',
+  'CFBundleShortVersionString',
+  'CFBundleVersion',
+];
 const APPLICATION = /\.app(?:[.-][^/]+)?$/i;
 const PACKAGE = /\.(?:app(?:[.-].+)?|bundle|framework|plugin|appex|xpc|kext|prefpane|pkg|qlgenerator|mdimporter|saver|service|action)$/i;
 const HELPER = /(?:^|[ ._-])helpers?(?:$|[ ._(\-])/i;
@@ -37,9 +47,7 @@ async function findIndexedApplications(query) {
 }
 
 async function readPlist(plist) {
-  const { stdout, stderr } = await run('/usr/bin/plutil', ['-convert', 'json', '-o', '-', '--', plist], COMMAND_OPTIONS);
-  if (stderr.trim()) throw new Error('无法读取应用信息');
-  return JSON.parse(stdout);
+  return readPlistFile(plist, { keys: DISCOVERY_PLIST_KEYS, maxBytes: 2 * 1024 * 1024, stringsOnly: true });
 }
 
 // Check ancestors as well as the leaf. A symlinked directory can otherwise
@@ -145,25 +153,28 @@ function createApplicationDiscovery({
     };
   }
 
-  async function collect(query, base, cachedMetadata) {
+  async function collect(query, basePromise, cachedMetadata) {
+    // Launch Spotlight index query in parallel with directory walk when cold.
+    const indexedPromise = Promise.resolve().then(() => indexedApplications(query))
+      .then(indexed => ({ ok: true, indexed }))
+      .catch(() => ({ ok: false, indexed: [] }));
+    const [base, indexedResult] = await Promise.all([basePromise, indexedPromise]);
     const notices = new Set(base.notices);
     const candidates = new Set(base.candidates);
-    try {
-      const indexed = await indexedApplications(query);
-      if (!Array.isArray(indexed)) throw new Error('invalid index result');
-      for (const target of indexed) {
+    if (indexedResult.ok && Array.isArray(indexedResult.indexed)) {
+      for (const target of indexedResult.indexed) {
         if (!isStandaloneApplicationCandidate(target)) continue;
         if (candidates.size < maxCandidates || candidates.has(target)) candidates.add(target);
         else notices.add('应用候选数量达到上限，已保留找到的应用。');
       }
-    } catch {
+    } else {
       notices.add('Spotlight 暂时不可用；已显示应用目录中找到的结果，可刷新重试。');
     }
     const results = new Map();
     const pending = [...candidates];
     let next = 0;
     const started = now();
-    await Promise.all(Array.from({ length: Math.min(8, pending.length) }, async () => {
+    await Promise.all(Array.from({ length: Math.min(16, pending.length) }, async () => {
       while (next < pending.length) {
         if (now() - started > timeBudgetMs) { notices.add('部分应用信息尚未读完，已保留找到的应用；可刷新重试。'); break; }
         const target = pending[next++];
@@ -210,7 +221,7 @@ function createApplicationDiscovery({
     }
     const base = baseline || baselinePending;
     const cachedMetadata = metadataCache;
-    const promise = Promise.resolve(base).then(value => collect(query, value, cachedMetadata));
+    const promise = collect(query, Promise.resolve(base), cachedMetadata);
     searches.set(query, promise);
     // Bound query cache during a long typing session.
     if (searches.size > 32) searches.delete(searches.keys().next().value);

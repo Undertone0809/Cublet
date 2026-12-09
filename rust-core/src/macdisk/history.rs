@@ -212,8 +212,8 @@ fn save(directory: &Path, state: &mut State) {
     let _ = fs::remove_file(temporary);
     state.catalog_stamp = stamp(&path);
 }
-// Deserialize only the source header. serde skips the directory index rather
-// than allocating tens of thousands of DiskEntry values for a history menu.
+// Deserialize only metadata needed by the catalog. CUBC lets the file reader
+// seek over both payload tables. For legacy JSON serde skips their values.
 #[derive(Deserialize)]
 struct Header {
     version: u32,
@@ -253,12 +253,11 @@ pub(super) fn header_reads() -> usize {
 fn header(path: &Path, identity: Stamp) -> Option<Record> {
     #[cfg(test)]
     HEADER_READS.fetch_add(1, Ordering::Relaxed);
-    let bytes = read_locked_cache_bytes(path)?;
-    let header: Header = serde_json::from_slice(&bytes).ok()?;
+    let (version, header) = cache_codec::read_header::<Header>(path)?;
     if header.key.len() > 4096
-        || header.snapshot.roots.len() > 8
+        || header.snapshot.roots.len() > MAX_SNAPSHOT_ROOTS
         || header.snapshot.scan_id.len() > 256
-        || header.version != CACHE_VERSION
+        || header.version != version
         || header.snapshot.status != "complete"
         || matches!(
             header.snapshot.freshness.as_deref(),
@@ -501,8 +500,7 @@ pub(crate) fn agent_history(requested_scope: Option<&str>) -> Result<AgentHistor
         .map(|baseline| {
             let read = |row: &Record| {
                 let path = directory.join(&row.filename);
-                read_locked_cache_bytes(&path)
-                    .and_then(|bytes| decode_cache(&bytes, &row.key, false))
+                read_locked_cache(&path, &row.key, false, true)
                     .filter(|cache| snapshot_id(&row.key, &cache.snapshot) == row.summary.id)
                     .ok_or("Saved MCP scan changed or could not be read; refresh to retry")
             };
