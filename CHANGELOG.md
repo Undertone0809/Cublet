@@ -1,5 +1,17 @@
 # Cublet changelog
 
+## 0.6.5 · 2026-12-09
+
+- Serve deep-directory drill-downs, wide-folder pagination, and disk capacity reads in Space Explorer directly from the local SQLite index. In paired M4 Pro benchmarks, repeated deep drill-downs drop from 408 ms to 0.37 ms, cold-reopen deep drill-downs from 418 ms to 0.75 ms, and 5,000-item folder pagination from 130 ms to 29 ms.
+- Upgrade the local scan cache to CUBC v4 so reopening saved snapshots is much faster (52k-folder cold reload drops from 72 ms to 3.8 ms, ~19x faster). Existing 0.6.4 caches rebuild cleanly once after upgrading, adding roughly 100 ms to initial large-tree indexing and ~10% to cache size; downgrading to 0.6.4 ignores the newer format and rescans safely without data loss.
+- Speed up scans without Full Disk Access (Basic Mode 100k-file scan drops from 1,138 ms to 119 ms, ~9.6x faster) and skewed directory trees (39k-folder tree from 1,024 ms to 670 ms). Cold full scans on large APFS trees remain bounded by macOS filesystem I/O (a 630k-file `/Applications` pass improves from 4.02 s to 3.43 s).
+- Parse macOS `Info.plist` metadata directly in-process instead of spawning `plutil`, speeding up cold Applications discovery by 2.2x to 3.7x (113-app batch parsing from 40 ms to 6.7 ms) and fixing missed detection of apps such as `Stocks.app`.
+- Memoize Space Explorer treemap tiles and isolate hover tooltip positioning so moving across dense maps triggers zero tile DOM updates.
+
+Paired measurements were collected against 0.6.4 on an Apple M4 Pro (macOS 26.6.2, APFS) with zero difference in byte totals, hard-link accounting, or application matches; timings vary by disk layout and Mac model.
+
+Available for Apple Silicon and Intel Macs running macOS 13 or later.
+
 ## 0.6.4 · 2026-12-07
 
 - Bundle the official `cublet` Agent Skill (`skills/cublet/`) covering everyday macOS disk triage, APFS reclamation verification, and safe Cublet Cleaner MCP workflows.
