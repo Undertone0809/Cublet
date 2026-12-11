@@ -242,11 +242,16 @@ fn tools_list_checks_all_four_stdio_modes() {
                 json!({"operationId":"missing","waitMs":0,"cancel":true}),
                 "Unknown or expired cleanup job",
             );
+            rpc.call_error(
+                "cleanup_status",
+                json!({"operationId":"missing","waitMs":2001}),
+                "Invalid argument waitMs (expected integer 0..=2000)",
+            );
             if enabled {
                 rpc.call_error(
                     "reclaim_space",
                     json!({"scope":"/unused","targetAvailableBytes":0}),
-                    "Invalid argument targetAvailableBytes",
+                    "Invalid argument targetAvailableBytes (expected integer >= 1)",
                 );
                 let scope = root.join("empty");
                 fs::create_dir(&scope).unwrap();
@@ -432,7 +437,7 @@ fn safe_stdio_calls_use_scoped_scan_and_cleanup_fixtures() {
         rpc.call_error(
             "search_applications",
             json!({"limit":201}),
-            "Invalid argument limit",
+            "Invalid argument limit (expected integer 1..=200)",
         );
         rpc.call_error(
             "preview_app_uninstall",

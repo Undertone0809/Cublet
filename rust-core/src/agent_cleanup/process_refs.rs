@@ -18,7 +18,7 @@ const MAX_PIDS: usize = 32_768;
 const MAX_ARG_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ARGS: usize = 32_768;
 const INSPECTION_TIME: Duration = Duration::from_secs(3);
-const COVERAGE: &str = "bounded ps-enumerated effective/real/saved current-user PID/birth and repeated vnode-identity-bound cwd with byte argument-token supersets including kernel executable; leading empty argv is indistinguishable from kernel padding and may add environment tokens; ordinary path operands only; ENOTDIR/ENAMETOOLONG tokens outside owner without cache/owner hints or resolved cache prefixes are excluded as non-path tokens; all-three-UID foreign processes without relevant hints are outside byte-argument provenance; opaque languages and future PID/UID/process changes are outside this observation; existing global command/open-path guards remain required";
+const COVERAGE: &str = "bounded ps-enumerated PID/birth and repeated vnode-identity-bound cwd with byte argument-token supersets including kernel executable; leading empty argv may add environment tokens; wholly foreign UIDs or verified setuid-root login/ps without relevant hints are outside byte-argument provenance; proven unrelated missing cwd permits absolute operands and conservative relative hints only; kernel-identified mixed-root loginwindow with unrelated cwd may lack argv; existing global command/open-path guards remain required; this is an observation, not exclusion of future changes";
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -29,6 +29,8 @@ pub(super) struct Observation {
     pub disappeared_pids: u64,
     pub retried_pids: u64,
     pub path_operands: u64,
+    pub unlinked_unrelated_cwd: u64,
+    pub system_argv_unavailable: u64,
     pub non_path_tokens_excluded: u64,
     pub coverage_boundary: &'static str,
 }
@@ -41,6 +43,8 @@ impl Default for Observation {
             disappeared_pids: 0,
             retried_pids: 0,
             path_operands: 0,
+            unlinked_unrelated_cwd: 0,
+            system_argv_unavailable: 0,
             non_path_tokens_excluded: 0,
             coverage_boundary: COVERAGE,
         }
@@ -70,20 +74,16 @@ struct Provenance {
     cargo: bool,
 }
 impl Provenance {
-    fn load(root: &Path) -> Result<Self, GuardFailure> {
+    fn load(kind: &str, root: &Path) -> Result<Self, GuardFailure> {
+        let cargo = kind == "rust_target";
+        let target_name = if cargo { "target" } else { "go-build" };
         let root =
             fs::canonicalize(root).map_err(|_| unavailable("cache identity cannot be resolved"))?;
         let target = root
             .ancestors()
-            .find(|p| {
-                matches!(
-                    p.file_name().and_then(OsStr::to_str),
-                    Some("target" | "go-build")
-                )
-            })
+            .find(|p| p.file_name() == Some(OsStr::new(target_name)))
             .ok_or_else(|| unavailable("no recognizable build cache ancestor"))?
             .to_path_buf();
-        let cargo = target.file_name() == Some(OsStr::new("target"));
         let parent = target
             .parent()
             .ok_or_else(|| unavailable("cache owner has no parent"))?;
@@ -107,16 +107,9 @@ impl Provenance {
             }
             parent.to_path_buf()
         } else {
-            let mut owner = None;
-            for directory in parent.ancestors().take(16) {
-                if ordinary_manifest(directory, &["go.mod", "go.work"])? {
-                    owner = Some(directory.to_path_buf());
-                    break;
-                }
-            }
-            owner.ok_or_else(|| {
-                unavailable("Go cache has no validated ordinary module/workspace ancestor")
-            })?
+            super::go_cache_owner(&target)
+                .map_err(|error| unavailable(&error))?
+                .0
         };
         Ok(Self {
             root,
@@ -134,6 +127,7 @@ impl Provenance {
     }
     fn hint(&self, bytes: &[u8]) -> bool {
         contains(bytes, self.root.as_os_str().as_bytes())
+            || contains(bytes, self.target.as_os_str().as_bytes())
             || contains(bytes, self.owner.as_os_str().as_bytes())
     }
 }
@@ -145,12 +139,14 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 struct Birth {
     sec: u64,
     usec: u64,
-    current_user: bool,
+    uids: [u32; 3],
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum InspectError {
     Gone,
     Unavailable,
+    PermissionDenied,
+    UnlinkedCwd { path: PathBuf, dev: u64, ino: u64 },
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct WorkingDirectory {
@@ -174,26 +170,58 @@ fn bind_working_directory(
     path: &Path,
     dev: u64,
     ino: u64,
+    confirm_unlinked: impl FnOnce() -> bool,
 ) -> Result<WorkingDirectory, InspectError> {
     if !path.is_absolute() || ino == 0 {
         return Err(InspectError::Unavailable);
     }
-    let path = fs::canonicalize(path).map_err(|_| InspectError::Unavailable)?;
-    let metadata = fs::metadata(&path).map_err(|_| InspectError::Unavailable)?;
+    let (canonical, metadata) = match fs::canonicalize(path)
+        .and_then(|canonical| fs::metadata(&canonical).map(|metadata| (canonical, metadata)))
+    {
+        Ok(pair) => pair,
+        Err(error)
+            if error.raw_os_error() == Some(libc::ENOENT) && dev != 0 && confirm_unlinked() =>
+        {
+            return Err(InspectError::UnlinkedCwd {
+                path: path.to_path_buf(),
+                dev,
+                ino,
+            });
+        }
+        Err(_) => return Err(InspectError::Unavailable),
+    };
     if !metadata.is_dir() || metadata_device(&metadata) != dev || metadata.ino() != ino {
         return Err(InspectError::Unavailable);
     }
-    Ok(WorkingDirectory { path, dev, ino })
+    Ok(WorkingDirectory {
+        path: canonical,
+        dev,
+        ino,
+    })
 }
 trait Inspector {
     fn birth(&mut self, pid: i32) -> Result<Birth, InspectError>;
     fn cwd(&mut self, pid: i32) -> Result<WorkingDirectory, InspectError>;
     fn argv(&mut self, pid: i32) -> Result<Vec<OsString>, InspectError>;
+    fn executable_path(&mut self, _pid: i32) -> Result<OsString, InspectError> {
+        Err(InspectError::Unavailable)
+    }
+    fn has_platform_identity(&mut self, _pid: i32, _signed_id: &[u8]) -> bool {
+        false
+    }
+    fn is_system_loginwindow(&mut self, _pid: i32) -> bool {
+        false
+    }
 }
+const SYSTEM_LOGIN: &[u8] = b"/usr/bin/login";
+const SYSTEM_PS: &[u8] = b"/bin/ps";
+
 struct PidHint {
     pid: i32,
-    current_user: bool,
+    uids: [u32; 3],
     relevant: bool,
+    relative_cache_hint: bool,
+    setuid_signing_id_hint: Option<&'static [u8]>,
 }
 fn enumerate(ps: &[u8], provenance: &Provenance) -> Result<Vec<PidHint>, GuardFailure> {
     if ps.len() > MAX_PS_BYTES {
@@ -229,14 +257,16 @@ fn enumerate(ps: &[u8], provenance: &Provenance) -> Result<Vec<PidHint>, GuardFa
                 .and_then(|field| field.parse::<u32>().ok())
                 .ok_or_else(|| unavailable("invalid structured process UID"))?;
         }
-        if fields.next().is_none() {
-            return Err(unavailable("missing structured process command"));
-        }
-        let uid = unsafe { libc::getuid() };
-        let euid = unsafe { libc::geteuid() };
-        let current_user = uids
-            .iter()
-            .any(|observed| *observed == uid || *observed == euid);
+        let comm = fields
+            .next()
+            .ok_or_else(|| unavailable("missing structured process command"))?;
+        // ucomm is the kernel's short name, not a path. When argv is
+        // unavailable Darwin ps can print a parenthesized short name.
+        let setuid_signing_id_hint: Option<&'static [u8]> = match (comm, fields.next()) {
+            (b"login", Some(SYSTEM_LOGIN | b"login" | b"(login)")) => Some(b"com.apple.login\0"),
+            (b"ps", Some(SYSTEM_PS | b"ps" | b"(ps)")) => Some(b"com.apple.ps\0"),
+            _ => None,
+        };
         if !seen.insert(pid) {
             return Err(unavailable("duplicate PID enumeration"));
         }
@@ -245,8 +275,10 @@ fn enumerate(ps: &[u8], provenance: &Provenance) -> Result<Vec<PidHint>, GuardFa
         }
         result.push(PidHint {
             pid,
-            current_user,
+            uids,
             relevant: provenance.hint(line),
+            relative_cache_hint: provenance.relative_cache_hint(line),
+            setuid_signing_id_hint,
         });
     }
     if result.is_empty() {
@@ -255,8 +287,12 @@ fn enumerate(ps: &[u8], provenance: &Provenance) -> Result<Vec<PidHint>, GuardFa
     Ok(result)
 }
 
-pub(super) fn check(root: &Path, ps_output: &[u8]) -> Result<Observation, GuardFailure> {
-    let provenance = Provenance::load(root)?;
+pub(super) fn check(
+    kind: &str,
+    root: &Path,
+    ps_output: &[u8],
+) -> Result<Observation, GuardFailure> {
+    let provenance = Provenance::load(kind, root)?;
     #[cfg(target_os = "macos")]
     {
         let mut inspector = Native::new()?;
@@ -276,12 +312,29 @@ fn inspect(
     ps_output: &[u8],
     inspector: &mut impl Inspector,
 ) -> Result<Observation, GuardFailure> {
+    inspect_for_user(
+        provenance,
+        ps_output,
+        inspector,
+        unsafe { libc::getuid() },
+        unsafe { libc::geteuid() },
+    )
+}
+
+fn inspect_for_user(
+    provenance: &Provenance,
+    ps_output: &[u8],
+    inspector: &mut impl Inspector,
+    uid: u32,
+    euid: u32,
+) -> Result<Observation, GuardFailure> {
     let started = Instant::now();
     let pids = enumerate(ps_output, provenance)?;
     let mut observation = Observation {
         enumerated_pids: pids.len() as u64,
         ..Observation::default()
     };
+    let own_uid = |observed| observed == uid || observed == euid;
     for hint in pids {
         if started.elapsed() > INSPECTION_TIME {
             return Err(unavailable("native snapshot time limit"));
@@ -289,16 +342,29 @@ fn inspect(
         if hint.pid == std::process::id() as i32 {
             continue;
         }
-        // Trusted structured PS observations distinguish a declared foreign-UID
-        // coverage boundary from a native permission failure. No failed syscall
-        // is used to infer ownership. Any one current real/effective/saved UID
-        // requires the strict native snapshots below.
-        if !hint.current_user {
-            if hint.relevant {
+        if !own_uid(hint.uids[0]) {
+            let mixed_uid = hint.uids[1..].iter().copied().any(own_uid);
+            if hint.relevant || (mixed_uid && hint.relative_cache_hint) {
                 return Err(pid_unavailable(hint.pid, "foreign_uid_owner_hint"));
             }
-            observation.outside_user_provenance += 1;
-            continue;
+            // A current real or saved UID can still imply a consumer. Only
+            // the named macOS utilities are exempt, after checking identity.
+            if !mixed_uid
+                || (hint.uids[0] == 0
+                    && match inspector.executable_path(hint.pid) {
+                        Ok(path) => matches!(path.as_bytes(), SYSTEM_LOGIN | SYSTEM_PS),
+                        // The ps command word may be supplied by the target.
+                        // Corroborate an exact row with the kernel's platform
+                        // signature identity before bypassing native argv.
+                        Err(InspectError::PermissionDenied) => hint
+                            .setuid_signing_id_hint
+                            .is_some_and(|id| inspector.has_platform_identity(hint.pid, id)),
+                        Err(_) => false,
+                    })
+            {
+                observation.outside_user_provenance += 1;
+                continue;
+            }
         }
         let mut complete = false;
         for attempt in 0..2 {
@@ -309,13 +375,13 @@ fn inspect(
                     complete = true;
                     break;
                 }
-                Err(InspectError::Unavailable) => {
+                Err(_) => {
                     // Ownership is unknown, so an unreadable PID cannot silently
                     // become an unrelated-user exception.
                     return Err(pid_unavailable(hint.pid, "ownership_birth"));
                 }
             };
-            if !before.current_user {
+            if before.uids != hint.uids {
                 // Observed current-user provenance changed between PS and native
                 // inspection. Retain rather than reclassifying an unreadable or
                 // reused PID as foreign.
@@ -323,7 +389,14 @@ fn inspect(
             }
             let cwd = inspector.cwd(hint.pid);
             let argv = inspector.argv(hint.pid);
+            let system_candidate = matches!(argv, Err(InspectError::PermissionDenied))
+                && before.uids == [uid, 0, 0]
+                && uid != 0
+                && !hint.relevant
+                && !hint.relative_cache_hint
+                && inspector.is_system_loginwindow(hint.pid);
             let cwd_after = inspector.cwd(hint.pid);
+            let system_loginwindow = system_candidate && inspector.is_system_loginwindow(hint.pid);
             let after = inspector.birth(hint.pid);
             match after {
                 Err(InspectError::Gone) => {
@@ -338,13 +411,19 @@ fn inspect(
                     }
                     return Err(pid_unavailable(hint.pid, "identity_churn"));
                 }
-                Err(InspectError::Unavailable) => {
+                Err(_) => {
                     return Err(pid_unavailable(hint.pid, "birth_recheck"));
                 }
                 _ => {}
             }
-            let cwd = cwd.map_err(|_| pid_unavailable(hint.pid, "cwd_identity"))?;
-            let cwd_after = cwd_after.map_err(|_| pid_unavailable(hint.pid, "cwd_recheck"))?;
+            // Compare both vnode snapshots including ENOENT and the original
+            // byte path. An unavailable read is not a stable missing CWD.
+            if !matches!(cwd, Ok(_) | Err(InspectError::UnlinkedCwd { .. })) {
+                return Err(pid_unavailable(hint.pid, "cwd_identity"));
+            }
+            if !matches!(cwd_after, Ok(_) | Err(InspectError::UnlinkedCwd { .. })) {
+                return Err(pid_unavailable(hint.pid, "cwd_recheck"));
+            }
             if cwd_after != cwd {
                 if attempt == 0 {
                     observation.retried_pids += 1;
@@ -352,16 +431,39 @@ fn inspect(
                 }
                 return Err(pid_unavailable(hint.pid, "cwd_churn"));
             }
+            let cwd_path = match &cwd {
+                Ok(cwd) if cwd.path.is_absolute() => Some(cwd.path.as_path()),
+                Err(InspectError::UnlinkedCwd { path, dev, ino })
+                    if !hint.relevant
+                        && !hint.relative_cache_hint
+                        && unrelated_unlinked_cwd(provenance, path, *dev, *ino, started) =>
+                {
+                    None
+                }
+                _ => return Err(pid_unavailable(hint.pid, "cwd_identity")),
+            };
+            if system_loginwindow
+                && cwd_path.is_some_and(|path| {
+                    !path.starts_with(&provenance.owner) && !provenance.references(path)
+                })
+            {
+                observation.system_argv_unavailable += 1;
+                complete = true;
+                break;
+            }
             let argv = argv.map_err(|_| pid_unavailable(hint.pid, "byte_argument_tokens"))?;
-            if !cwd.path.is_absolute() || argv.is_empty() {
+            if argv.is_empty() {
                 return Err(pid_unavailable(hint.pid, "incomplete_snapshot"));
             }
-            evaluate(provenance, &cwd.path, &argv, &mut observation, started).map_err(
+            evaluate(provenance, cwd_path, &argv, &mut observation, started).map_err(
                 |mut failure| {
                     failure.message = format!("pid={} {}", hint.pid, failure.message);
                     failure
                 },
             )?;
+            if cwd_path.is_none() {
+                observation.unlinked_unrelated_cwd += 1;
+            }
             observation.inspected_current_user += 1;
             complete = true;
             break;
@@ -373,28 +475,104 @@ fn inspect(
     Ok(observation)
 }
 
+fn unrelated_unlinked_cwd(
+    provenance: &Provenance,
+    path: &Path,
+    dev: u64,
+    ino: u64,
+    started: Instant,
+) -> bool {
+    if !path.is_absolute()
+        || dev == 0
+        || ino == 0
+        || path.starts_with(&provenance.owner)
+        || path
+            .components()
+            .any(|component| component == Component::ParentDir)
+    {
+        return false;
+    }
+    // Check every anchor from the selected subtree up to its owner, even
+    // when the kernel's former spelling is outside that tree.
+    let mut anchors = HashSet::new();
+    for anchor in provenance
+        .root
+        .ancestors()
+        .take_while(|p| p.starts_with(&provenance.owner))
+    {
+        let Ok(metadata) = fs::metadata(anchor) else {
+            return false;
+        };
+        if !metadata.is_dir() {
+            return false;
+        }
+        anchors.insert((metadata_device(&metadata), metadata.ino()));
+    }
+    if anchors.contains(&(dev, ino)) {
+        return false;
+    }
+    // A still-existing symlink/case-folded prefix can resolve under the owner
+    // even though the full kernel path now returns ENOENT. Inspect identities
+    // as well as spellings in case canonicalization preserves a filesystem alias.
+    let Ok(resolved) = resolve_operand(path, started, provenance) else {
+        return false;
+    };
+    if resolved.starts_with(&provenance.owner) {
+        return false;
+    }
+    resolved.ancestors().all(|ancestor| {
+        if started.elapsed() > INSPECTION_TIME {
+            return false;
+        }
+        match fs::metadata(ancestor) {
+            Ok(m) => !anchors.contains(&(metadata_device(&m), m.ino())),
+            Err(e) => e.raw_os_error() == Some(libc::ENOENT),
+        }
+    })
+}
+
 fn evaluate(
     provenance: &Provenance,
-    cwd: &Path,
+    cwd: Option<&Path>,
     argv: &[OsString],
     observation: &mut Observation,
     started: Instant,
 ) -> Result<(), GuardFailure> {
-    let cwd = fs::canonicalize(cwd)
+    let cwd = cwd
+        .map(fs::canonicalize)
+        .transpose()
         .map_err(|_| unavailable("working directory identity cannot be resolved"))?;
-    if provenance.references(&cwd) {
+    if cwd
+        .as_deref()
+        .is_some_and(|path| provenance.references(path))
+    {
         return Err(active("working directory is inside cache"));
     }
-    let project_cwd = cwd.starts_with(&provenance.owner);
+    let project_cwd = cwd
+        .as_deref()
+        .is_some_and(|path| path.starts_with(&provenance.owner));
     let program = Path::new(&argv[0])
         .file_name()
         .unwrap_or_default()
         .as_bytes();
-    if project_cwd
-        && ((provenance.cargo && matches!(program, b"cargo" | b"rustc" | b"rustdoc"))
-            || (!provenance.cargo && program == b"go"))
+    // An identified Go build tool can use any standalone cache, including the
+    // runtime default or GOENV configuration. Missing argv GOCACHE is not
+    // evidence that it uses a different cache.
+    if (!provenance.cargo
+        && matches!(
+            program,
+            b"go" | b"compile" | b"link" | b"cgo" | b"asm" | b"vet"
+        ))
+        || (project_cwd
+            && ((provenance.cargo && matches!(program, b"cargo" | b"rustc" | b"rustdoc"))
+                || (!provenance.cargo && program == b"go")))
     {
-        return Err(active("compiler/build process in owning project"));
+        return Err(active("compiler/build process may use the selected cache"));
+    }
+    if cwd.is_none() && provenance.cargo && matches!(program, b"cargo" | b"rustc" | b"rustdoc") {
+        return Err(unavailable(
+            "compiler/build process with unlinked working directory",
+        ));
     }
     let mut bytes = 0usize;
     if argv.len() > MAX_ARGS + 1 {
@@ -413,6 +591,22 @@ fn evaluate(
         }
         if raw.is_empty() {
             continue;
+        }
+        if cwd.is_none()
+            && (provenance.hint(raw)
+                || raw
+                    .split(|b| *b == b'/')
+                    .any(|part| matches!(part, b".." | b"target" | b"go-build"))
+                || raw
+                    .split(|b| *b == b'=')
+                    .skip(1)
+                    .any(|suffix| suffix.split(|b| *b == b'/').any(|part| part == b".."))
+                || contains(raw, b"target/")
+                || contains(raw, b"go-build/"))
+        {
+            return Err(unavailable(
+                "relevant argument with unlinked working directory",
+            ));
         }
         let operand = if raw.starts_with(b"--") {
             match raw.iter().position(|b| *b == b'=') {
@@ -435,8 +629,12 @@ fn evaluate(
         let path = Path::new(OsStr::from_bytes(operand));
         let joined = if path.is_absolute() {
             path.to_path_buf()
-        } else {
+        } else if let Some(cwd) = &cwd {
             cwd.join(path)
+        } else {
+            // No invented base for relative non-path tokens (URLs, opaque
+            // unrelated flags). Absolute operands still get physical checks.
+            continue;
         };
         let resolved = match resolve_operand(&joined, started, provenance) {
             Ok(resolved) => resolved,
@@ -454,7 +652,9 @@ fn evaluate(
             }
         };
         observation.path_operands += 1;
-        if provenance.references(&resolved) {
+        if provenance.references(&resolved)
+            || (cwd.is_none() && resolved.starts_with(&provenance.owner))
+        {
             return Err(active("byte argv path operand resolves into cache"));
         }
         // Scripts/response/embedded option languages must not gain a clean
@@ -627,10 +827,33 @@ fn parse_procargs(bytes: &[u8]) -> Result<Vec<OsString>, InspectError> {
 }
 
 #[cfg(target_os = "macos")]
+fn missing_vnode(vnode: &libc::vnode_info) -> bool {
+    unsafe extern "C" {
+        fn fsgetpath(
+            path: *mut libc::c_char,
+            size: usize,
+            fsid: *const libc::fsid_t,
+            inode: u64,
+        ) -> libc::ssize_t;
+    }
+    // Darwin can return a stale spelling *and* stale nonzero link count from
+    // PROC_PIDVNODEPATHINFO. Look up the same filesystem ID and inode
+    // independently. ENOENT after a rename alone is not enough.
+    let mut path = [0u8; libc::MAXPATHLEN as usize];
+    let rc = unsafe {
+        fsgetpath(
+            path.as_mut_ptr().cast(),
+            path.len(),
+            &vnode.vi_fsid,
+            vnode.vi_stat.vst_ino,
+        )
+    };
+    rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT)
+}
+
+#[cfg(target_os = "macos")]
 struct Native {
     argmax: usize,
-    uid: libc::uid_t,
-    euid: libc::uid_t,
 }
 #[cfg(target_os = "macos")]
 impl Native {
@@ -656,19 +879,33 @@ impl Native {
         }
         Ok(Self {
             argmax: argmax as usize,
-            uid: unsafe { libc::getuid() },
-            euid: unsafe { libc::geteuid() },
         })
     }
     fn failure(pid: i32) -> InspectError {
-        // EINVAL is also used for inaccessible/unsupported proc flavors. Only
-        // a separate liveness probe proving ESRCH classifies disappearance.
+        // The inspection errno alone does not prove disappearance. In
+        // particular, kill(pid, 0) still succeeds for an unreaped zombie.
+        let error = std::io::Error::last_os_error();
         let rc = unsafe { libc::kill(pid, 0) };
         if rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
-            InspectError::Gone
+            return InspectError::Gone;
+        }
+        if Self::kernel_pid_gone(pid) {
+            return InspectError::Gone;
+        }
+        if matches!(error.raw_os_error(), Some(libc::EACCES | libc::EPERM)) {
+            InspectError::PermissionDenied
         } else {
             InspectError::Unavailable
         }
+    }
+
+    fn kernel_pid_gone(pid: libc::pid_t) -> bool {
+        unsafe extern "C" {
+            fn cublet_darwin_pid_gone(pid: libc::pid_t) -> libc::c_int;
+        }
+        // A failed/partial query or a live reused PID is not evidence that
+        // the PID is gone. Preserve the original inspection error in those cases.
+        unsafe { cublet_darwin_pid_gone(pid) == 1 }
     }
 }
 #[cfg(target_os = "macos")]
@@ -691,9 +928,7 @@ impl Inspector for Native {
         Ok(Birth {
             sec: info.pbi_start_tvsec,
             usec: info.pbi_start_tvusec,
-            current_user: [info.pbi_uid, info.pbi_ruid, info.pbi_svuid]
-                .iter()
-                .any(|uid| *uid == self.uid || *uid == self.euid),
+            uids: [info.pbi_uid, info.pbi_ruid, info.pbi_svuid],
         })
     }
     fn cwd(&mut self, pid: i32) -> Result<WorkingDirectory, InspectError> {
@@ -730,7 +965,65 @@ impl Inspector for Native {
             &path,
             info.pvi_cdir.vip_vi.vi_stat.vst_dev as u64,
             info.pvi_cdir.vip_vi.vi_stat.vst_ino,
+            || missing_vnode(&info.pvi_cdir.vip_vi),
         )
+    }
+    fn executable_path(&mut self, pid: i32) -> Result<OsString, InspectError> {
+        // proc_pidpath reads the kernel's executable vnode, not mutable argv.
+        let mut bytes = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+        let got = unsafe { libc::proc_pidpath(pid, bytes.as_mut_ptr().cast(), bytes.len() as u32) };
+        if got <= 0 {
+            return Err(
+                if std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) {
+                    InspectError::PermissionDenied
+                } else {
+                    InspectError::Unavailable
+                },
+            );
+        }
+        bytes
+            .iter()
+            .position(|b| *b == 0)
+            .filter(|end| *end == got as usize)
+            .map(|end| OsString::from_vec(bytes[..end].to_vec()))
+            .ok_or(InspectError::Unavailable)
+    }
+    fn is_system_loginwindow(&mut self, pid: i32) -> bool {
+        self.executable_path(pid).is_ok_and(|path| {
+            path.as_bytes()
+                == b"/System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow"
+        })
+    }
+    fn has_platform_identity(&mut self, pid: i32, signed_id: &[u8]) -> bool {
+        // XNU's read-only code-signing operations. CS_OPS_IDENTITY returns
+        // an 8-byte blob header (big-endian total length) then a NUL-terminated ID.
+        unsafe extern "C" {
+            fn csops(
+                pid: libc::pid_t,
+                op: libc::c_uint,
+                data: *mut libc::c_void,
+                len: usize,
+            ) -> libc::c_int;
+        }
+        const CS_OPS_STATUS: libc::c_uint = 0;
+        const CS_OPS_IDENTITY: libc::c_uint = 11;
+        const VALID_PLATFORM: u32 = 0x0400_0001; // CS_PLATFORM_BINARY | CS_VALID
+        let mut flags = 0u32;
+        let rc = unsafe {
+            csops(
+                pid,
+                CS_OPS_STATUS,
+                (&mut flags as *mut u32).cast(),
+                std::mem::size_of::<u32>(),
+            )
+        };
+        if rc != 0 || flags & VALID_PLATFORM != VALID_PLATFORM {
+            return false;
+        }
+        let mut blob = [0u8; 64];
+        let rc = unsafe { csops(pid, CS_OPS_IDENTITY, blob.as_mut_ptr().cast(), blob.len()) };
+        let end = u32::from_be_bytes([blob[4], blob[5], blob[6], blob[7]]) as usize;
+        rc == 0 && blob.get(8..end) == Some(signed_id)
     }
     fn argv(&mut self, pid: i32) -> Result<Vec<OsString>, InspectError> {
         let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
@@ -781,7 +1074,7 @@ mod tests {
             Self(fs::canonicalize(path).unwrap())
         }
         fn provenance(&self) -> Provenance {
-            Provenance::load(&self.0.join("target")).unwrap()
+            Provenance::load("rust_target", &self.0.join("target")).unwrap()
         }
     }
     impl Drop for Fixture {
@@ -799,7 +1092,7 @@ mod tests {
         let mut observation = Observation::default();
         evaluate(
             &f.provenance(),
-            cwd,
+            Some(cwd),
             &args.iter().map(|a| os(a)).collect::<Vec<_>>(),
             &mut observation,
             Instant::now(),
@@ -853,7 +1146,7 @@ mod tests {
         assert_eq!(
             evaluate(
                 &f.provenance(),
-                &f.0,
+                Some(&f.0),
                 &tokens,
                 &mut observation,
                 Instant::now()
@@ -869,7 +1162,7 @@ mod tests {
         assert_eq!(
             evaluate(
                 &f.provenance(),
-                &f.0,
+                Some(&f.0),
                 &tokens,
                 &mut observation,
                 Instant::now()
@@ -1145,7 +1438,7 @@ mod tests {
         Birth {
             sec,
             usec: 0,
-            current_user: true,
+            uids: [unsafe { libc::getuid() }; 3],
         }
     }
     struct Fake {
@@ -1153,6 +1446,9 @@ mod tests {
         cwd: Result<WorkingDirectory, InspectError>,
         cwd_changes: VecDeque<Result<WorkingDirectory, InspectError>>,
         argv: Result<Vec<OsString>, InspectError>,
+        executable_path: Result<OsString, InspectError>,
+        platform_identity: Option<&'static [u8]>,
+        system_loginwindow: bool,
     }
     impl Inspector for Fake {
         fn birth(&mut self, _: i32) -> Result<Birth, InspectError> {
@@ -1166,17 +1462,29 @@ mod tests {
         fn argv(&mut self, _: i32) -> Result<Vec<OsString>, InspectError> {
             self.argv.clone()
         }
+        fn executable_path(&mut self, _: i32) -> Result<OsString, InspectError> {
+            self.executable_path.clone()
+        }
+        fn has_platform_identity(&mut self, _: i32, signed_id: &[u8]) -> bool {
+            self.platform_identity == Some(signed_id)
+        }
+        fn is_system_loginwindow(&mut self, _: i32) -> bool {
+            self.system_loginwindow
+        }
     }
     fn working_directory(path: &Path) -> WorkingDirectory {
         let metadata = fs::metadata(path).unwrap();
-        bind_working_directory(path, metadata_device(&metadata), metadata.ino()).unwrap()
+        bind_working_directory(path, metadata_device(&metadata), metadata.ino(), || false).unwrap()
     }
     fn fake(f: &Fixture, births: &[Result<Birth, InspectError>]) -> Fake {
         Fake {
-            births: births.iter().copied().collect(),
+            births: births.iter().cloned().collect(),
             cwd: Ok(working_directory(&f.0)),
             cwd_changes: VecDeque::new(),
             argv: Ok(vec![os(b"resident"), os(b"unrelated")]),
+            executable_path: Err(InspectError::Unavailable),
+            platform_identity: None,
+            system_loginwindow: false,
         }
     }
     fn ps() -> Vec<u8> {
@@ -1201,17 +1509,28 @@ mod tests {
         let original = working_directory(&f.0);
         let tail = f.0.join("unrelated-tail");
         fs::create_dir(&tail).unwrap();
-        assert!(bind_working_directory(&tail, original.dev, original.ino).is_err());
+        assert!(bind_working_directory(&tail, original.dev, original.ino, || false).is_err());
+        assert!(bind_working_directory(
+            &f.0.join("missing-tail"),
+            original.dev,
+            original.ino,
+            || false
+        )
+        .is_err());
+        assert!(bind_working_directory(
+            Path::new("relative-tail"),
+            original.dev,
+            original.ino,
+            || false
+        )
+        .is_err());
         assert!(
-            bind_working_directory(&f.0.join("missing-tail"), original.dev, original.ino).is_err()
+            bind_working_directory(&f.0, original.dev.wrapping_add(1), original.ino, || false)
+                .is_err()
         );
-        assert!(
-            bind_working_directory(Path::new("relative-tail"), original.dev, original.ino).is_err()
-        );
-        assert!(bind_working_directory(&f.0, original.dev.wrapping_add(1), original.ino).is_err());
-        assert!(bind_working_directory(&f.0, original.dev, 0).is_err());
+        assert!(bind_working_directory(&f.0, original.dev, 0, || false).is_err());
         assert_eq!(
-            bind_working_directory(&f.0, original.dev, original.ino).unwrap(),
+            bind_working_directory(&f.0, original.dev, original.ino, || false).unwrap(),
             original
         );
     }
@@ -1223,7 +1542,7 @@ mod tests {
         fs::create_dir(&second).unwrap();
         let first = working_directory(&f.0);
         let second = working_directory(&second);
-        let births = [Ok(birth(1)); 4];
+        let births = vec![Ok(birth(1)); 4];
         let mut once = fake(&f, &births);
         once.cwd_changes = [
             Ok(first.clone()),
@@ -1305,7 +1624,7 @@ mod tests {
         let mut other = fake(
             &f,
             &[Ok(Birth {
-                current_user: false,
+                uids: [foreign_uid(); 3],
                 ..birth(1)
             })],
         );
@@ -1316,7 +1635,7 @@ mod tests {
         let mut other_hint = fake(
             &f,
             &[Ok(Birth {
-                current_user: false,
+                uids: [foreign_uid(); 3],
                 ..birth(1)
             })],
         );
@@ -1328,24 +1647,32 @@ mod tests {
     }
 
     #[test]
-    fn structured_uid_boundary_requires_all_three_foreign_and_no_hint() {
+    fn structured_effective_uid_boundary_requires_no_hint() {
         let f = Fixture::new();
         let uid = unsafe { libc::getuid() };
         let foreign = foreign_uid();
         for current_slot in 0..3 {
             let mut uids = [foreign; 3];
             uids[current_slot] = uid;
-            let ps = format!("2000000000 {} {} {} resident\n", uids[0], uids[1], uids[2]);
-            let mut denied = fake(&f, &[Err(InspectError::Unavailable)]);
-            assert_eq!(
-                disposition(inspect(&f.provenance(), ps.as_bytes(), &mut denied)),
-                GuardDisposition::InspectionUnavailable
-            );
+            let ps = |command: &str| {
+                format!("2000000000 {} {} {} {command}\n", uids[0], uids[1], uids[2])
+            };
+            let mut denied = fake(&f, &[Err(InspectError::PermissionDenied)]);
+            let failure =
+                inspect(&f.provenance(), ps("cargo build").as_bytes(), &mut denied).unwrap_err();
+            assert!(failure.message.contains("ownership_birth"));
+            if current_slot != 0 {
+                let mut denied = fake(&f, &[]);
+                let relevant = ps(&format!("resident {}", f.0.display()));
+                let failure =
+                    inspect(&f.provenance(), relevant.as_bytes(), &mut denied).unwrap_err();
+                assert!(failure.message.contains("foreign_uid_owner_hint"));
+            }
         }
         let mut ownership_changed = fake(
             &f,
             &[Ok(Birth {
-                current_user: false,
+                uids: [foreign_uid(); 3],
                 ..birth(1)
             })],
         );
@@ -1376,6 +1703,427 @@ mod tests {
     }
 
     #[test]
+    fn mixed_uid_root_exception_requires_exact_system_identity_and_no_hints() {
+        let f = Fixture::new();
+        let provenance = f.provenance();
+        let uids = [0, 501, 0];
+        let observe =
+            |uids: [u32; 3], command: &str, executable_path, platform_identity, births: &[_]| {
+                let ps = format!("2000000000 {} {} {} {command}\n", uids[0], uids[1], uids[2]);
+                let mut inspector = fake(&f, births);
+                inspector.executable_path = executable_path;
+                inspector.platform_identity = platform_identity;
+                inspect_for_user(&provenance, ps.as_bytes(), &mut inspector, 501, 501)
+            };
+        let denied = [Err(InspectError::PermissionDenied)];
+        let arbitrary = observe(
+            uids,
+            "cargo build",
+            Ok(os(b"/opt/bin/cargo")),
+            None,
+            &denied,
+        )
+        .unwrap_err();
+        assert!(arbitrary.message.contains("ownership_birth"));
+
+        for (path, command, hidden, signed_id) in [
+            (
+                SYSTEM_LOGIN,
+                "login /usr/bin/login -pf user",
+                "login (login)",
+                b"com.apple.login\0".as_slice(),
+            ),
+            (
+                SYSTEM_PS,
+                "ps /bin/ps -ax",
+                "ps (ps)",
+                b"com.apple.ps\0".as_slice(),
+            ),
+        ] {
+            let observed = observe(uids, command, Ok(os(path)), None, &[]).unwrap();
+            assert_eq!(observed.outside_user_provenance, 1);
+            assert_eq!(observed.inspected_current_user, 0);
+            let observed = observe(
+                uids,
+                hidden,
+                Err(InspectError::PermissionDenied),
+                Some(signed_id),
+                &[],
+            )
+            .unwrap();
+            assert_eq!(observed.outside_user_provenance, 1);
+            assert!(observe(
+                uids,
+                command,
+                Err(InspectError::PermissionDenied),
+                None,
+                &denied
+            )
+            .is_err());
+            assert!(observe(
+                uids,
+                command,
+                Err(InspectError::Unavailable),
+                Some(signed_id),
+                &denied
+            )
+            .is_err());
+            assert!(observe(
+                [502, 501, 502],
+                command,
+                Ok(os(path)),
+                Some(signed_id),
+                &denied
+            )
+            .is_err());
+            for hint in [
+                format!("{command} {}", f.0.display()),
+                format!("{command} target/debug/foo"),
+            ] {
+                let failure = observe(uids, &hint, Ok(os(path)), Some(signed_id), &[]).unwrap_err();
+                assert!(failure.message.contains("foreign_uid_owner_hint"));
+            }
+        }
+
+        for (command, executable_path, platform_identity) in [
+            (
+                "login /usr/bin/login -pf user",
+                Ok(os(b"/opt/bin/login")),
+                Some(b"com.apple.login\0".as_slice()),
+            ),
+            (
+                "login /usr/bin/login-wrapper",
+                Err(InspectError::PermissionDenied),
+                Some(b"com.apple.login\0".as_slice()),
+            ),
+            (
+                "cargo /usr/bin/login",
+                Err(InspectError::PermissionDenied),
+                Some(b"com.apple.login\0".as_slice()),
+            ),
+            (
+                "login /usr/bin/login",
+                Err(InspectError::PermissionDenied),
+                Some(b"com.apple.ps\0".as_slice()),
+            ),
+        ] {
+            assert!(observe(uids, command, executable_path, platform_identity, &denied).is_err());
+        }
+    }
+
+    #[test]
+    fn missing_cwd_exception_requires_repeated_vnode_identity_and_unrelated_arguments() {
+        let f = Fixture::new();
+        let cwd =
+            f.0.parent()
+                .unwrap()
+                .join(f.0.file_name().unwrap())
+                .with_extension("removed");
+        fs::create_dir(&cwd).unwrap();
+        let vnode = working_directory(&cwd);
+        fs::remove_dir(&cwd).unwrap();
+        assert_eq!(
+            bind_working_directory(&cwd, vnode.dev, vnode.ino, || false),
+            Err(InspectError::Unavailable)
+        );
+        let unlinked = bind_working_directory(&cwd, vnode.dev, vnode.ino, || true).unwrap_err();
+        assert_eq!(
+            unlinked,
+            InspectError::UnlinkedCwd {
+                path: cwd.clone(),
+                dev: vnode.dev,
+                ino: vnode.ino
+            }
+        );
+        let provenance = f.provenance();
+        let simulate = |cwd: InspectError, args: Vec<OsString>| {
+            let mut inspector = fake(&f, &[Ok(birth(1)), Ok(birth(1))]);
+            inspector.cwd = Err(cwd);
+            inspector.argv = Ok(args);
+            inspect(&provenance, &ps(), &mut inspector)
+        };
+        let clean = || {
+            vec![
+                os(b"/usr/bin/true"),
+                os(b"chrome-extension://opaque/index.html"),
+            ]
+        };
+        let observed = simulate(unlinked.clone(), clean()).unwrap();
+        assert_eq!(observed.unlinked_unrelated_cwd, 1);
+        assert_eq!(
+            serde_json::to_value(observed).unwrap()["unlinkedUnrelatedCwd"],
+            1
+        );
+
+        let alias = cwd.with_extension("alias");
+        symlink(&f.0, &alias).unwrap();
+        for path in [
+            f.0.join("target/deleted"),
+            f.0.join("deleted"),
+            alias.join("deleted"),
+            cwd.join("../").join(f.0.file_name().unwrap()),
+        ] {
+            assert!(simulate(
+                InspectError::UnlinkedCwd {
+                    path,
+                    dev: vnode.dev,
+                    ino: vnode.ino
+                },
+                clean()
+            )
+            .is_err());
+        }
+        fs::remove_file(&alias).unwrap();
+        for anchor in [&provenance.root, &provenance.target, &provenance.owner] {
+            let live = working_directory(anchor);
+            assert!(simulate(
+                InspectError::UnlinkedCwd {
+                    path: cwd.clone(),
+                    dev: live.dev,
+                    ino: live.ino
+                },
+                clean()
+            )
+            .is_err());
+        }
+        for arg in [
+            provenance.root.join("debug/operand").into_os_string(),
+            os(b"target/debug/operand"),
+            os(b"go-build/ab/operand"),
+            os(b"../maybe/operand"),
+            os(b"--output=../maybe/operand"),
+        ] {
+            assert!(simulate(unlinked.clone(), vec![os(b"consumer"), arg]).is_err());
+        }
+        assert!(simulate(InspectError::PermissionDenied, clean())
+            .unwrap_err()
+            .message
+            .contains("cwd_identity"));
+        let mut denied = fake(&f, &[Ok(birth(1)), Ok(birth(1))]);
+        denied.cwd = Err(unlinked);
+        denied.argv = Err(InspectError::PermissionDenied);
+        assert!(inspect(&provenance, &ps(), &mut denied)
+            .unwrap_err()
+            .message
+            .contains("byte_argument_tokens"));
+    }
+
+    #[test]
+    fn mixed_root_loginwindow_argv_denial_is_a_narrow_kernel_identity_exception() {
+        let f = Fixture::new();
+        let uid = unsafe { libc::getuid() };
+        if uid == 0 {
+            return;
+        }
+        let system_birth = Birth {
+            uids: [uid, 0, 0],
+            ..birth(1)
+        };
+        let ps = format!("2000000000 {uid} 0 0 loginwindow console\n");
+        let simulate = |kernel_match: bool, cwd: &Path, argv: InspectError| {
+            let mut inspector = fake(&f, &[Ok(system_birth), Ok(system_birth)]);
+            inspector.cwd = Ok(working_directory(cwd));
+            inspector.argv = Err(argv);
+            inspector.system_loginwindow = kernel_match;
+            inspect(&f.provenance(), ps.as_bytes(), &mut inspector)
+        };
+        let outside = f.0.parent().unwrap();
+        assert_eq!(
+            simulate(true, outside, InspectError::PermissionDenied)
+                .unwrap()
+                .system_argv_unavailable,
+            1
+        );
+        assert!(simulate(false, outside, InspectError::PermissionDenied).is_err());
+        assert!(simulate(true, outside, InspectError::Unavailable).is_err());
+        assert!(simulate(true, &f.0, InspectError::PermissionDenied).is_err());
+    }
+
+    #[test]
+    fn standalone_go_cache_retains_default_and_custom_cache_builders() {
+        let f = Fixture::new();
+        let cache = f.0.join("Library/Caches/go-build");
+        fs::create_dir_all(cache.join("ab")).unwrap();
+        fs::write(cache.join("trim.txt"), b"0").unwrap();
+        let provenance = Provenance::load("go_build_cache", &cache).unwrap();
+        assert_eq!(provenance.owner, provenance.target);
+        let mut observation = Observation::default();
+        for program in ["go", "compile", "link", "cgo", "asm", "vet"] {
+            for args in [
+                vec![format!("/opt/go/bin/{program}").into(), "build".into()],
+                vec![
+                    format!("/opt/go/bin/{program}").into(),
+                    format!("GOCACHE={}", cache.display()).into(),
+                ],
+            ] {
+                let failure = evaluate(
+                    &provenance,
+                    Some(&f.0),
+                    &args,
+                    &mut observation,
+                    Instant::now(),
+                )
+                .unwrap_err();
+                assert_eq!(failure.disposition, GuardDisposition::ObservedActive);
+            }
+        }
+        evaluate(
+            &provenance,
+            Some(&f.0),
+            &[os(b"/usr/bin/true")],
+            &mut observation,
+            Instant::now(),
+        )
+        .unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_zombie_birth_is_gone_and_inspection_counts_disappearance() {
+        use std::process::{Child, Command};
+
+        struct ReapChild(Child);
+        impl Drop for ReapChild {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let f = Fixture::new();
+        let mut native = Native::new().unwrap();
+        let mut child = ReapChild(Command::new("/usr/bin/true").spawn().unwrap());
+        let pid = child.0.id() as libc::pid_t;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let mut status: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            let rc = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    pid as libc::id_t,
+                    &mut status,
+                    libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+                )
+            };
+            if rc == 0 && unsafe { status.si_pid() } == pid {
+                break;
+            }
+            if rc < 0 {
+                let error = std::io::Error::last_os_error();
+                assert_eq!(error.raw_os_error(), Some(libc::EINTR), "{error}");
+            }
+            assert!(Instant::now() < deadline, "child did not exit");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // waitid with WNOWAIT observed exit without reaping the PID.
+        assert_eq!(unsafe { libc::kill(pid, 0) }, 0);
+        assert!(!Native::kernel_pid_gone(std::process::id() as libc::pid_t));
+        assert_eq!(native.birth(pid), Err(InspectError::Gone));
+        let uid = unsafe { libc::getuid() };
+        let euid = unsafe { libc::geteuid() };
+        let ps = format!("{pid} {euid} {uid} {euid} /usr/bin/true\n");
+        let observed = inspect(&f.provenance(), ps.as_bytes(), &mut native).unwrap();
+        assert_eq!(observed.disappeared_pids, 1);
+        assert_eq!(observed.inspected_current_user, 0);
+        assert!(child.0.wait().unwrap().success());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_vnode_lookup_distinguishes_renamed_and_removed_cwd() {
+        use std::process::{Command, Stdio};
+        let f = Fixture::new();
+        let project = f.0.join("project");
+        let renamed = f.0.join("renamed");
+        fs::create_dir(&project).unwrap();
+        let native = &mut Native::new().unwrap();
+        let mut child = Command::new("/bin/cat")
+            .current_dir(&project)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        let before = native.cwd(pid);
+        let rename = fs::rename(&project, &renamed);
+        let moved = native.cwd(pid);
+        let remove = fs::remove_dir(&renamed);
+        let unlinked = native.cwd(pid);
+        let _ = child.kill();
+        let _ = child.wait();
+        rename.unwrap();
+        remove.unwrap();
+        let before = before.unwrap();
+        assert_eq!(
+            moved.unwrap(),
+            WorkingDirectory {
+                path: renamed.clone(),
+                ..before.clone()
+            }
+        );
+        assert_eq!(
+            unlinked,
+            Err(InspectError::UnlinkedCwd {
+                path: renamed,
+                dev: before.dev,
+                ino: before.ino
+            })
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_live_go_build_retains_standalone_default_cache() {
+        use std::process::{Command, Stdio};
+
+        // Go is optional for building Cublet. The synthetic tool matrix above
+        // is unconditional, while this case exercises macOS live proc data.
+        let Ok(version) = Command::new("go")
+            .arg("version")
+            .env("GOTOOLCHAIN", "local")
+            .output()
+        else {
+            return;
+        };
+        assert!(version.status.success());
+        let f = Fixture::new();
+        let project = f.0.join("module");
+        fs::create_dir(&project).unwrap();
+        fs::write(project.join("go.mod"), b"module fixture\ngo 1.18\n").unwrap();
+        // Hold the parser on a synthetic, empty named pipe. No external
+        // downloads or compiler subprocesses are needed to keep Go live.
+        let fifo = project.join("held.go");
+        let name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let cache = f.0.join("Library/Caches/go-build");
+        fs::create_dir_all(cache.join("ab")).unwrap();
+        fs::write(cache.join("trim.txt"), b"0").unwrap();
+        let mut child = Command::new("go")
+            .arg("build")
+            .current_dir(&project)
+            .env("HOME", &f.0)
+            .env("GOTOOLCHAIN", "local")
+            .env("GOENV", "off")
+            .env("GOWORK", "off")
+            .env("GOFLAGS", "")
+            .env("GOPROXY", "off")
+            .env_remove("GOCACHE")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let uid = unsafe { libc::getuid() };
+        let euid = unsafe { libc::geteuid() };
+        let ps = format!("{} {euid} {uid} {euid} go build\n", child.id());
+        let checked = check("go_build_cache", &cache, ps.as_bytes());
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(disposition(checked), GuardDisposition::ObservedActive);
+    }
+
+    #[test]
     fn malformed_enumeration_and_unvalidated_owner_are_unknown() {
         let f = Fixture::new();
         for bytes in [
@@ -1388,7 +2136,7 @@ mod tests {
             assert!(enumerate(bytes, &f.provenance()).is_err());
         }
         fs::remove_file(f.0.join("Cargo.toml")).unwrap();
-        assert!(Provenance::load(&f.0.join("target")).is_err());
+        assert!(Provenance::load("rust_target", &f.0.join("target")).is_err());
     }
 
     #[test]
@@ -1397,13 +2145,13 @@ mod tests {
         fs::write(f.0.join("go.mod"), b"module ownedfixture\n").unwrap();
         let cache = f.0.join("nested/go-build");
         fs::create_dir_all(cache.join("pkg")).unwrap();
-        let provenance = Provenance::load(&cache).unwrap();
+        let provenance = Provenance::load("go_build_cache", &cache).unwrap();
         assert!(!provenance.cargo);
         assert_eq!(provenance.owner, f.0);
         let mut observation = Observation::default();
         let failure = evaluate(
             &provenance,
-            &f.0,
+            Some(&f.0),
             &[os(b"consumer"), os(b"nested/go-build/pkg/input.a")],
             &mut observation,
             Instant::now(),
@@ -1424,9 +2172,9 @@ mod tests {
             !parent_has_manifest,
             "owned fixture requires no unrelated ancestor Go manifest"
         );
-        assert!(Provenance::load(&cache).is_err());
+        assert!(Provenance::load("go_build_cache", &cache).is_err());
         symlink("missing-module", f.0.join("go.mod")).unwrap();
-        assert!(Provenance::load(&cache).is_err());
+        assert!(Provenance::load("go_build_cache", &cache).is_err());
     }
 
     #[cfg(target_os = "macos")]

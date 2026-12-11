@@ -268,7 +268,10 @@ fn open_child(parent: &File, name: &OsStr) -> Result<File, String> {
     }
 }
 fn stat_child(parent: &File, name: &OsStr) -> Result<libc::stat, String> {
-    let name = cstr(name)?;
+    stat_child_io(parent, name).map_err(|e| format!("{e}"))
+}
+fn stat_child_io(parent: &File, name: &OsStr) -> std::io::Result<libc::stat> {
+    let name = CString::new(name.as_bytes()).map_err(std::io::Error::other)?;
     let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
     if unsafe {
         libc::fstatat(
@@ -279,7 +282,7 @@ fn stat_child(parent: &File, name: &OsStr) -> Result<libc::stat, String> {
         )
     } != 0
     {
-        return Err(os_error());
+        return Err(std::io::Error::last_os_error());
     }
     Ok(unsafe { stat.assume_init() })
 }
@@ -367,7 +370,11 @@ fn safe_root(path: &Path) -> Result<(PathBuf, File), String> {
     }
     Ok((prefix, dir))
 }
-fn validate_kind(kind: &str, root: &Path, handle: &File) -> Result<PathBuf, String> {
+struct ValidatedCache {
+    prefix: PathBuf,
+    standalone_go: bool,
+}
+fn validate_kind(kind: &str, root: &Path, handle: &File) -> Result<ValidatedCache, String> {
     validate_kind_observed(kind, root, handle, None)
 }
 fn validate_kind_observed(
@@ -375,7 +382,7 @@ fn validate_kind_observed(
     root: &Path,
     handle: &File,
     mut source_events: Option<&mut u64>,
-) -> Result<PathBuf, String> {
+) -> Result<ValidatedCache, String> {
     let cache_name = match kind {
         "rust_target" => "target",
         "go_build_cache" => "go-build",
@@ -413,13 +420,30 @@ fn validate_kind_observed(
             }
         }
     }
+    let standalone_go = if kind == "go_build_cache" {
+        for directory in root.ancestors().take_while(|p| p.starts_with(cache)) {
+            let (_, dir) = safe_root(directory)?;
+            if go_source_boundary(&dir)? {
+                if let Some(events) = source_events.as_deref_mut() {
+                    *events += 1;
+                }
+                return Err("Source manifest/Git boundary inside Go cache retained".into());
+            }
+        }
+        go_cache_owner(cache)?.1.is_none()
+    } else {
+        false
+    };
     if stat_child(handle, OsStr::new("Cargo.toml")).is_ok() {
         if let Some(events) = source_events {
             *events += 1;
         }
         return Err("Source manifest inside selected scope retained".into());
     }
-    Ok(prefix)
+    Ok(ValidatedCache {
+        prefix,
+        standalone_go,
+    })
 }
 
 fn go_hex(s: &str, n: usize) -> bool {
@@ -427,6 +451,142 @@ fn go_hex(s: &str, n: usize) -> bool {
         && s.bytes()
             .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
 }
+fn go_source_boundary(directory: &File) -> Result<bool, String> {
+    for name in [".git", "Cargo.toml", "go.mod", "go.work"] {
+        match stat_child_io(directory, OsStr::new(name)) {
+            Ok(_) => return Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("Cannot inspect Go cache source boundary: {e}")),
+        }
+    }
+    Ok(false)
+}
+
+// Standalone caches have no module consumer owner. Use the cache itself as
+// their bounded provenance root, never the whole Home or parent Caches tree.
+fn go_cache_owner(cache: &Path) -> Result<(PathBuf, Option<&'static str>), String> {
+    let parent = cache.parent().ok_or("Go cache has no parent")?;
+    for (depth, directory) in parent.ancestors().enumerate() {
+        if depth >= 64 {
+            return Err("Go owner ancestry budget exceeded".into());
+        }
+        let (_, handle) = safe_root(directory)?;
+        let mut found = None;
+        for name in ["go.work", "go.mod"] {
+            match stat_child_io(&handle, OsStr::new(name)) {
+                Ok(stat)
+                    if stat.st_mode & libc::S_IFMT == libc::S_IFREG
+                        && !stat_is_placeholder(&stat) =>
+                {
+                    found = found.or(Some(name));
+                }
+                Ok(_) => return Err("Go owner manifest is not an ordinary local file".into()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("Go owner manifest inspection unavailable: {e}")),
+            }
+        }
+        if found.is_some() {
+            return Ok((directory.to_path_buf(), found));
+        }
+    }
+    validate_standalone_go_cache(cache)?;
+    Ok((cache.to_path_buf(), None))
+}
+
+fn stat_is_placeholder(stat: &libc::stat) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        stat.st_flags & 0x40000000 != 0
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = stat;
+        false
+    }
+}
+
+fn validate_standalone_go_cache(cache: &Path) -> Result<(), String> {
+    let (_, handle) = safe_root(cache)?;
+    let device = handle.metadata().map_err(|e| e.to_string())?.dev();
+    let mut trim = false;
+    let mut readme = false;
+    let mut shards = 0;
+    for (index, entry) in fs::read_dir(cache).map_err(|e| e.to_string())?.enumerate() {
+        if index >= 260 {
+            return Err("Standalone Go cache root entry budget exceeded".into());
+        }
+        let name = entry.map_err(|e| e.to_string())?.file_name();
+        let stat = stat_child_io(&handle, &name).map_err(|e| e.to_string())?;
+        if stat.st_dev as u64 != device || stat_is_placeholder(&stat) {
+            return Err("Standalone Go cache has a mount or cloud boundary".into());
+        }
+        let name = name
+            .to_str()
+            .ok_or("Unrecognized standalone Go cache entry")?;
+        match (name, stat.st_mode & libc::S_IFMT) {
+            ("trim.txt", libc::S_IFREG) => {
+                let bytes = go_marker_prefix(&handle, name, &stat, 32)?;
+                trim = std::str::from_utf8(&bytes)
+                    .ok()
+                    .is_some_and(|s| s.trim().parse::<u64>().is_ok());
+            }
+            ("README", libc::S_IFREG) => {
+                const HEADER: &[u8] =
+                    b"This directory holds cached build artifacts from the Go build system.\n";
+                readme = go_marker_prefix(&handle, name, &stat, HEADER.len() as u64)? == HEADER;
+            }
+            // Go's fuzz corpus and Cublet's private recovery area are never
+            // among eligible shard directories.
+            ("fuzz", libc::S_IFDIR) => {}
+            (name, libc::S_IFDIR)
+                if name
+                    .strip_prefix(".msm-cleanup-")
+                    .is_some_and(|id| go_hex(id, 32)) => {}
+            (name, libc::S_IFDIR) if go_hex(name, 2) => shards += 1,
+            _ => return Err("Unrecognized entry in standalone Go cache root; retained".into()),
+        }
+    }
+    if !(shards > 0 && (trim || readme)) {
+        return Err("Standalone Go cache requires Go metadata and an ordinary hex shard".into());
+    }
+    Ok(())
+}
+
+fn go_marker_prefix(
+    parent: &File,
+    name: &str,
+    anchor: &libc::stat,
+    limit: u64,
+) -> Result<Vec<u8>, String> {
+    let name = cstr(OsStr::new(name))?;
+    let fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(os_error());
+    }
+    let file = unsafe { File::from_raw_fd(fd) };
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file()
+        || meta.dev() != anchor.st_dev as u64
+        || meta.ino() != anchor.st_ino
+        || meta.nlink() != 1
+        || placeholder(&meta)
+        || (name.as_bytes() == b"trim.txt" && meta.len() > limit)
+    {
+        return Err("Standalone Go cache marker is not an ordinary bounded local file".into());
+    }
+    let mut bytes = Vec::new();
+    file.take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    Ok(bytes)
+}
+
 fn eligible(kind: &str, relative: &Path, is_dir: bool) -> bool {
     let parts: Vec<_> = relative
         .components()
@@ -1032,7 +1192,7 @@ impl AgentCleanup {
     ) -> Result<Plan, String> {
         let start = Instant::now();
         let (root, handle) = safe_root(path)?;
-        let scope_prefix = validate_kind(kind, &root, &handle)?;
+        let cache = validate_kind(kind, &root, &handle)?;
         let root_metadata = handle.metadata().map_err(|e| e.to_string())?;
         let mut plan = Plan {
             id: plan_id.into(),
@@ -1064,11 +1224,20 @@ impl AgentCleanup {
             // Symlink-safe directory descriptors are used for validation; read_dir
             // is metadata-only and every planned deletion uses anchored handles.
             let directory_handle =
-                open_planned_directory(&handle, &relative, &plan.directories, false, None)?;
+                open_planned_directory(&handle, &relative, &plan.directories, None, None)?;
             if !relative.as_os_str().is_empty()
-                && (stat_child(&directory_handle, OsStr::new("Cargo.toml")).is_ok()
-                    || stat_child(&directory_handle, OsStr::new(".git")).is_ok())
+                && (if kind == "go_build_cache" {
+                    go_source_boundary(&directory_handle)?
+                } else {
+                    stat_child(&directory_handle, OsStr::new("Cargo.toml")).is_ok()
+                        || stat_child(&directory_handle, OsStr::new(".git")).is_ok()
+                })
             {
+                if cache.standalone_go {
+                    return Err(
+                        "Source/Git boundary inside standalone Go cache shard; retained".into(),
+                    );
+                }
                 plan.skipped += 1;
                 plan.protection.retained.source_boundaries += 1;
                 issue(
@@ -1105,13 +1274,33 @@ impl AgentCleanup {
                     continue;
                 }
                 let metadata = fs::symlink_metadata(&child).map_err(|e| e.to_string())?;
+                let cache_relative = cache.prefix.join(&child_relative);
+                let eligible_entry = eligible(kind, &cache_relative, metadata.is_dir());
+                // Go 1.25 can store executables in a data-artifact directory.
+                // Recognize its name without planning the directory or its contents.
+                let go_executable_dir = cache.standalone_go
+                    && metadata.is_dir()
+                    && !placeholder(&metadata)
+                    && metadata.dev() == plan.root_identity.dev
+                    && !cloud_path(&child)
+                    && entry.file_name().as_bytes().ends_with(b"-d")
+                    && eligible(kind, &cache_relative, false);
+                if cache.standalone_go
+                    && (!cache.prefix.as_os_str().is_empty() || !relative.as_os_str().is_empty())
+                    && !eligible_entry
+                    && !go_executable_dir
+                {
+                    return Err(
+                        "Unrecognized entry inside standalone Go cache shard; retained".into(),
+                    );
+                }
                 if child_relative.to_str().is_none()
                     || metadata.file_type().is_symlink()
                     || placeholder(&metadata)
                     || metadata.dev() != plan.root_identity.dev
                     || cloud_path(&child)
                     || (!metadata.is_file() && !metadata.is_dir())
-                    || !eligible(kind, &scope_prefix.join(&child_relative), metadata.is_dir())
+                    || !eligible_entry
                 {
                     plan.skipped += 1;
                     if metadata.file_type().is_symlink() {
@@ -1122,7 +1311,11 @@ impl AgentCleanup {
                     issue(
                         &mut plan.issues,
                         &child,
-                        "Symlink, cloud, mount, special or unrecognized boundary retained",
+                        if go_executable_dir {
+                            "Go cached executable directory retained"
+                        } else {
+                            "Symlink, cloud, mount, special or unrecognized boundary retained"
+                        },
                     );
                     continue;
                 }
@@ -1163,12 +1356,12 @@ impl AgentCleanup {
     }
     #[cfg(test)]
     fn process_check(&self, root: &Path) -> Result<(), String> {
-        self.process_check_detail(root)
+        self.process_check_detail("rust_target", root)
             .map(|_| ())
             .map_err(|failure| failure.message)
     }
-    fn execution_process_check(&self, root: &Path, receipt: &mut Value) -> Result<(), String> {
-        self.process_check_detail(root)
+    fn execution_process_check(&self, plan: &Plan, receipt: &mut Value) -> Result<(), String> {
+        self.process_check_detail(&plan.kind, &plan.root)
             .map(|observation| {
                 receipt["processReferenceCoverage"] = json!(observation);
                 receipt["processReferenceCoverage"]["state"] = json!("scoped_process_observation");
@@ -1197,7 +1390,7 @@ impl AgentCleanup {
             }
             let snapshot =
                 incoming_refs::inspect(&plan.kind, &plan.root, Some(authorization_scope))?;
-            self.execution_process_check(&plan.root, receipt)?;
+            self.execution_process_check(plan, receipt)?;
             snapshot.revalidate()?;
             let (_, current) = safe_root(&plan.root)?;
             if !plan.root_identity.same_object(&Identity::metadata(
@@ -1227,7 +1420,11 @@ impl AgentCleanup {
             }
         }
     }
-    fn process_check_detail(&self, root: &Path) -> Result<process_refs::Observation, GuardFailure> {
+    fn process_check_detail(
+        &self,
+        kind: &str,
+        root: &Path,
+    ) -> Result<process_refs::Observation, GuardFailure> {
         #[cfg(test)]
         if let Some(result) = self
             .inner
@@ -1240,8 +1437,25 @@ impl AgentCleanup {
                 .map(|_| process_refs::Observation::default())
                 .map_err(GuardFailure::from);
         }
+        // Inventory open paths first: the slower lsof must not age the PID
+        // snapshot used by native birth, cwd and argument inspection.
+        let output = bounded_output(
+            Command::new("/usr/sbin/lsof").args(["-nP", "-Fpn"]),
+            Duration::from_secs(8),
+        )
+        .map_err(|e| format!("Open-path inspection failed; retained: {e}"))?;
+        if !output.status.success() || !output.stderr.is_empty() {
+            return Err(format!(
+                "Open-path inspection incomplete; retained: {}",
+                String::from_utf8_lossy(&output.stderr)
+                    .chars()
+                    .take(300)
+                    .collect::<String>()
+            )
+            .into());
+        }
         let ps = bounded_output(
-            ps_command()?.args(["-axo", "pid=,uid=,ruid=,svuid=,command="]),
+            ps_command()?.args(["-axww", "-o", "pid=,uid=,ruid=,svuid=,ucomm=,command="]),
             Duration::from_secs(3),
         )
         .map_err(|e| format!("Process inspection failed; retained: {e}"))?;
@@ -1266,21 +1480,6 @@ impl AgentCleanup {
                 });
             }
         }
-        let output = bounded_output(
-            Command::new("/usr/sbin/lsof").args(["-nP", "-Fpn"]),
-            Duration::from_secs(8),
-        )
-        .map_err(|e| format!("Open-path inspection failed; retained: {e}"))?;
-        if !output.status.success() || !output.stderr.is_empty() {
-            return Err(format!(
-                "Open-path inspection incomplete; retained: {}",
-                String::from_utf8_lossy(&output.stderr)
-                    .chars()
-                    .take(300)
-                    .collect::<String>()
-            )
-            .into());
-        }
         let mut own = false;
         for line in String::from_utf8_lossy(&output.stdout).lines() {
             if let Some(pid) = line.strip_prefix('p') {
@@ -1299,7 +1498,7 @@ impl AgentCleanup {
                 }
             }
         }
-        process_refs::check(root, &ps.stdout)
+        process_refs::check(kind, root, &ps.stdout)
     }
     fn run_execution<F, G>(&self, job_id: &str, plan: &Plan, cancel: &AtomicBool, before: F)
     where
@@ -1383,7 +1582,7 @@ impl AgentCleanup {
             )?;
             // Refuse known active inputs before creating coordination metadata;
             // recheck after holding Cargo locks to cover intervening writers.
-            self.execution_process_check(&plan.root, &mut receipt)?;
+            self.execution_process_check(plan, &mut receipt)?;
             let authorized_scope = context.authorization_scope.as_deref().unwrap_or(&plan.root);
             let cargo_paths = cargo_coordination_paths(plan)?;
             let quarantine_name = format!(".msm-cleanup-{job_id}");
@@ -1433,7 +1632,7 @@ impl AgentCleanup {
                 return Err(error);
             }
             receipt["coordinationLocksHeld"] = json!(cargo_paths.len());
-            self.execution_process_check(&plan.root, &mut receipt)?;
+            self.execution_process_check(plan, &mut receipt)?;
             let mut tracked = git::Tracked::load(&plan.root).inspect_err(|_| {
                 protection.execution.git = git::Observation::unavailable();
             })?;
@@ -1563,7 +1762,7 @@ impl AgentCleanup {
                     &root,
                     parent_relative,
                     &plan.directories,
-                    true,
+                    Some(&plan.kind),
                     Some(&mut protection.execution.retained.source_boundaries),
                 ) {
                     Ok(p) => p,
@@ -1775,12 +1974,16 @@ fn open_planned_directory(
     root: &File,
     relative: &Path,
     directories: &HashMap<PathBuf, Identity>,
-    protect_sources: bool,
+    kind: Option<&str>,
     mut source_events: Option<&mut u64>,
 ) -> Result<File, String> {
     let mut dir = root.try_clone().map_err(|e| e.to_string())?;
     let mut prefix = PathBuf::new();
-    if protect_sources && source_marker(&dir) {
+    if kind
+        .map(|kind| source_marker(&dir, kind))
+        .transpose()?
+        .unwrap_or(false)
+    {
         if let Some(events) = source_events.as_deref_mut() {
             *events += 1;
         }
@@ -1792,7 +1995,11 @@ fn open_planned_directory(
         };
         prefix.push(name);
         dir = open_child(&dir, name)?;
-        if protect_sources && source_marker(&dir) {
+        if kind
+            .map(|kind| source_marker(&dir, kind))
+            .transpose()?
+            .unwrap_or(false)
+        {
             if let Some(events) = source_events.as_deref_mut() {
                 *events += 1;
             }
@@ -1809,9 +2016,12 @@ fn open_planned_directory(
     }
     Ok(dir)
 }
-fn source_marker(directory: &File) -> bool {
-    stat_child(directory, OsStr::new("Cargo.toml")).is_ok()
-        || stat_child(directory, OsStr::new(".git")).is_ok()
+fn source_marker(directory: &File, kind: &str) -> Result<bool, String> {
+    if kind == "go_build_cache" {
+        return go_source_boundary(directory);
+    }
+    Ok(stat_child(directory, OsStr::new("Cargo.toml")).is_ok()
+        || stat_child(directory, OsStr::new(".git")).is_ok())
 }
 
 fn restore_exclusive(from: &File, name: &OsStr, to: &File, target: &OsStr) -> Result<(), String> {
@@ -2133,6 +2343,74 @@ mod tests {
         assert!(result["error"].as_str().unwrap().contains("lsof"));
         assert!(file.exists());
     }
+    #[test]
+    fn standalone_go_preview_and_execution_require_go_layout_and_recheck_new_sources() {
+        let f = Fixture::new();
+        let cache = f.root.join("Library/Caches/go-build");
+        let shard = cache.join("ab");
+        fs::create_dir_all(&shard).unwrap();
+        let file = shard.join(format!("ab{}-d", "1".repeat(62)));
+        fs::write(&file, b"synthetic Go data artifact").unwrap();
+        let service = f.service(true);
+        let (_, handle) = safe_root(&cache).unwrap();
+        assert!(validate_kind("go_build_cache", &cache, &handle).is_err());
+        fs::write(cache.join("trim.txt"), b"not a Go trim timestamp").unwrap();
+        assert!(validate_kind("go_build_cache", &cache, &handle).is_err());
+        fs::write(cache.join("trim.txt"), b"1700000000").unwrap();
+        fs::write(cache.join("source.go"), b"package preserved").unwrap();
+        assert!(validate_kind("go_build_cache", &cache, &handle).is_err());
+        fs::remove_file(cache.join("source.go")).unwrap();
+        fs::create_dir(cache.join(".git")).unwrap();
+        assert!(validate_kind("go_build_cache", &cache, &handle).is_err());
+        fs::remove_dir(cache.join(".git")).unwrap();
+        fs::create_dir(cache.join("fuzz")).unwrap();
+        fs::write(cache.join("fuzz/input"), b"retained corpus").unwrap();
+
+        let plan = preview(&service, &cache, "go_build_cache");
+        assert_eq!(plan["plannedFiles"], 1, "{plan}");
+        fs::write(shard.join("go.mod"), b"module preserve").unwrap();
+        let blocked = execute(&service, &plan);
+        assert_eq!(blocked["deletedFiles"], 0, "{blocked}");
+        assert!(file.is_file());
+        fs::remove_file(shard.join("go.mod")).unwrap();
+
+        let plan = preview(&service, &cache, "go_build_cache");
+        let result = execute(&service, &plan);
+        assert_eq!(result["deletedFiles"], 1, "{result}");
+        assert!(cache.join("trim.txt").is_file());
+        assert!(cache.join("fuzz/input").is_file());
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn standalone_go_cache_retains_executable_directory_but_cleans_regular_artifacts() {
+        let f = Fixture::new();
+        let cache = f.root.join("Library/Caches/go-build");
+        let shard = cache.join("ab");
+        let executable_dir = shard.join(format!("ab{}-d", "1".repeat(62)));
+        let executable = executable_dir.join("tool");
+        fs::create_dir_all(&executable_dir).unwrap();
+        fs::write(cache.join("trim.txt"), b"1700000000").unwrap();
+        fs::write(&executable, b"synthetic cached executable").unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let data = shard.join(format!("ab{}-d", "2".repeat(62)));
+        let action = shard.join(format!("ab{}-a", "3".repeat(62)));
+        fs::write(&data, b"data artifact").unwrap();
+        fs::write(&action, b"action artifact").unwrap();
+        let service = f.service(true);
+        let plan = preview(&service, &cache, "go_build_cache");
+        assert_eq!(plan["plannedFiles"], 2, "{plan}");
+        let result = execute(&service, &plan);
+        assert_eq!(result["deletedFiles"], 2, "{result}");
+        assert!(!data.exists());
+        assert!(!action.exists());
+        assert_eq!(
+            fs::read(&executable).unwrap(),
+            b"synthetic cached executable"
+        );
+    }
+
     #[test]
     fn go_cache_layout_retains_unknown_and_fuzz_data() {
         let f = Fixture::new();
@@ -2525,7 +2803,7 @@ mod tests {
         *s.inner.process_guard.lock().unwrap() = None;
         let ps_denied = ps_denied_by_test_environment();
         if ps_denied {
-            let failure = s.process_check_detail(&target).unwrap_err();
+            let failure = s.process_check_detail("rust_target", &target).unwrap_err();
             assert_eq!(failure.disposition, GuardDisposition::InspectionUnavailable);
             assert!(failure.message.contains("Operation not permitted"));
         } else {
@@ -2536,7 +2814,7 @@ mod tests {
             .stdin(File::open(&file).unwrap())
             .spawn()
             .unwrap();
-        let outcome = s.process_check_detail(&target);
+        let outcome = s.process_check_detail("rust_target", &target);
         let _ = child.kill();
         let _ = child.wait();
         let failure = outcome.unwrap_err();
@@ -2625,6 +2903,7 @@ mod tests {
         );
         let go = f.root.join("go-build/ab");
         fs::create_dir_all(&go).unwrap();
+        fs::write(f.root.join("go-build/trim.txt"), b"1700000000").unwrap();
         fs::write(go.join(format!("ab{}-a", "0".repeat(62))), b"go cache").unwrap();
         assert_eq!(preview(&s, &go, "go_build_cache")["plannedFiles"], 1);
     }

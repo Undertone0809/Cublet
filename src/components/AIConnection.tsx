@@ -183,7 +183,7 @@ export function AIConnection({ locale }: { locale: "zh" | "en" }) {
             <div className="ai-connection-panel-heading ai-connection-setup">
               <div className="ai-connection-setup-copy">
                 <h2 id="ai-setup-title">Cublet Cleaner</h2>
-                <p>{tr("让你的 Agent 使用 Cublet 清理磁盘，内置 cublet Skill 随应用自动更新。", "Let your agent clean disk space with Cublet. The bundled cublet Skill updates with the app.")}</p>
+                <p>{tr("让你的 Agent 使用 Cublet 扫描分析与清理磁盘，内置 cublet Skill 随应用自动更新。", "Let your agent analyze and clean disk space with Cublet. The bundled cublet Skill updates with the app.")}</p>
                 <p className="ai-connection-skill-note" role="status" data-ai-skill-note={skillNotice?.kind ?? "none"}>
                   {skillNotice?.message ?? ""}
                 </p>

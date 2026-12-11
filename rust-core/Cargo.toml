@@ -27,3 +27,6 @@ walkdir = "2.5"
 rusqlite = { version = "0.41", features = ["bundled", "fallible_uint"] }
 libc = "0.2"
 sha2 = "0.10"
+
+[build-dependencies]
+cc = "1"

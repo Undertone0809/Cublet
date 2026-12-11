@@ -62,7 +62,7 @@ fn tools(cleanup: bool) -> Vec<Value> {
         tool("scan_growth", "Compare retained complete same-policy measurements. Growth is endpoint allocation, not disk free-space recovery. Historical queries do not start live scans.", json!({"jobId":job,"path":path,"baselineId":job,"offset":offset,"limit":limit}), &["jobId"], json!({"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false})),
         tool("scan_history", "List this scope's retained complete measurement identities and real times. Partial scans never become completed history.", json!({"jobId":job,"offset":offset,"limit":limit}), &["jobId"], json!({"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false})),
         tool("scan_cancel", "Request cancellation of this session's audit while preserving its usable historical baseline.", json!({"jobId":job}), &["jobId"], json!({"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false})),
-        tool("cleanup_preview", "Plan explicit rebuildable Rust target or Go build-cache contents asynchronously. This is a metadata-only preview. Explain rebuilding cost and obtain user authorization for the exact scope before execute. Poll cleanup_status. Huge/inaccessible/in-use trees return a specific limitation. Sources, module downloads and application data are outside these providers.", json!({"kind":{"type":"string","enum":["rust_target","go_build_cache"]},"path":path}), &["kind","path"], json!({"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false})),
+        tool("cleanup_preview", "Plan explicit rebuildable Rust target or Go build-cache contents asynchronously. This is a read-only preview. Explain rebuilding cost and obtain user authorization for the exact scope before execute. Poll cleanup_status. Huge/inaccessible/in-use trees return a specific limitation. Sources, module downloads and application data are outside these providers.", json!({"kind":{"type":"string","enum":["rust_target","go_build_cache"]},"path":path}), &["kind","path"], json!({"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false})),
         tool("cleanup_status", "Read cleanup preview or durable execution receipt. Reports allocated estimates separately from signed observed volume delta. Concurrent writes can outweigh deletion. Successful/partial execution schedules a fresh scoped scan while retaining history.", json!({"jobId":job}), &["jobId"], json!({"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false})),
         tool("cleanup_cancel", "Request cooperative cancellation and preserve any partial execution receipt. Read cleanup_status for the final result.", json!({"jobId":job}), &["jobId"], json!({"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false})),
     ];
@@ -134,10 +134,22 @@ fn validate_arguments(definition: &Value, args: &Value) -> Result<(), String> {
                         }
                     })
             }),
-            Some("integer") => value.as_u64().is_some_and(|n| {
-                n >= rule["minimum"].as_u64().unwrap_or(0)
-                    && n <= rule["maximum"].as_u64().unwrap_or(u64::MAX)
-            }),
+            Some("integer") => {
+                let min = rule["minimum"].as_u64();
+                let max = rule["maximum"].as_u64();
+                let valid = value
+                    .as_u64()
+                    .is_some_and(|n| n >= min.unwrap_or(0) && n <= max.unwrap_or(u64::MAX));
+                if !valid && (value.is_i64() || value.is_u64()) {
+                    let range = match (min, max) {
+                        (Some(min), Some(max)) => format!("{min}..={max}"),
+                        (None, Some(max)) => format!("0..={max}"),
+                        (min, None) => format!(">= {}", min.unwrap_or(0)),
+                    };
+                    return Err(format!("Invalid argument {key} (expected integer {range})"));
+                }
+                valid
+            }
             _ => false,
         };
         if !valid
@@ -885,7 +897,7 @@ mod tests {
                 "reclaim_space",
                 json!({"scope":"/fixture","targetAvailableBytes":1}),
                 json!({"scope":"/fixture","targetAvailableBytes":0}),
-                "targetAvailableBytes",
+                "targetAvailableBytes (expected integer >= 1)",
             ),
             (
                 &compact,

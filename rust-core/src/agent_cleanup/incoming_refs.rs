@@ -669,7 +669,7 @@ fn inspect_with_limits_and_hook(
                     .parent()
                     .ok_or_else(|| unknown("Cargo owner parent unavailable"))?
                     .to_path_buf(),
-                OsString::from("Cargo.toml"),
+                Some("Cargo.toml"),
             )
         }
         "go_build_cache" => {
@@ -677,46 +677,7 @@ fn inspect_with_limits_and_hook(
                 .ancestors()
                 .find(|p| p.file_name() == Some(OsStr::new("go-build")))
                 .ok_or_else(|| unknown("Go cache provenance unavailable"))?;
-            let mut found = None;
-            for (depth, candidate) in cache.ancestors().skip(1).enumerate() {
-                if started.elapsed() > limits.elapsed {
-                    return Err(unknown("time budget exceeded"));
-                }
-                if depth >= 64 {
-                    return Err(unknown("Go owner ancestry budget exceeded"));
-                }
-                let (_, directory) = safe_root(candidate).map_err(unknown)?;
-                for name in ["go.work", "go.mod"] {
-                    let marker = super::cstr(OsStr::new(name)).map_err(unknown)?;
-                    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
-                    let rc = unsafe {
-                        libc::fstatat(
-                            directory.as_raw_fd(),
-                            marker.as_ptr(),
-                            stat.as_mut_ptr(),
-                            libc::AT_SYMLINK_NOFOLLOW,
-                        )
-                    };
-                    if rc != 0 {
-                        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::NotFound {
-                            return Err(unknown("Go owner manifest inspection unavailable"));
-                        }
-                        continue;
-                    }
-                    let stat = unsafe { stat.assume_init() };
-                    if !ordinary(&stat, libc::S_IFREG) || stat_placeholder(&stat) {
-                        return Err(unknown("Go owner manifest is not an ordinary local file"));
-                    }
-                    found = Some((candidate.to_path_buf(), OsString::from(name)));
-                    break;
-                }
-                if found.is_some() {
-                    break;
-                }
-            }
-            found.ok_or_else(|| {
-                unknown("no validated Go consumer owner; global cache provenance unknown")
-            })?
+            super::go_cache_owner(cache).map_err(unknown)?
         }
         _ => return Err(unknown("unsupported cache kind")),
     };
@@ -725,10 +686,15 @@ fn inspect_with_limits_and_hook(
     if owner_identity.dev != cache_identity.dev {
         return Err(unknown("cross-volume consumer owner"));
     }
-    let manifest = stat_child(&owner_handle, &manifest_name).map_err(unknown)?;
-    if !ordinary(&manifest, libc::S_IFREG) || stat_placeholder(&manifest) {
-        return Err(unknown("consumer manifest is not an ordinary local file"));
-    }
+    let manifest = manifest_name
+        .map(|name| {
+            let stat = stat_child(&owner_handle, OsStr::new(name)).map_err(unknown)?;
+            if !ordinary(&stat, libc::S_IFREG) || stat_placeholder(&stat) {
+                return Err(unknown("consumer manifest is not an ordinary local file"));
+            }
+            Ok((name, stat_identity(&stat)))
+        })
+        .transpose()?;
     let mut inspector = Inspector {
         started,
         limits,
@@ -752,10 +718,13 @@ fn inspect_with_limits_and_hook(
     inspector
         .initial_roots
         .insert(owner.clone(), owner_identity.clone());
-    // Include the ordinary provenance marker in the sealed file anchors.
-    inspector
-        .referents
-        .insert(owner.join(&manifest_name), stat_identity(&manifest));
+    // Project ownership is sealed against its manifest. Standalone cache
+    // ownership is sealed by the cache handle and a fresh shape validation.
+    if let Some((name, identity)) = &manifest {
+        inspector
+            .referents
+            .insert(owner.join(name), identity.clone());
+    }
     let scope = match authorization_scope {
         Some(scope) => {
             let (scope, scope_handle) = safe_root(scope).map_err(unknown)?;
@@ -786,11 +755,23 @@ fn inspect_with_limits_and_hook(
     inspector.traverse()?;
     inspector.revalidate()?;
     if metadata_identity(&owner_handle)? != owner_identity
-        || stat_identity(&stat_child(&owner_handle, &manifest_name).map_err(unknown)?)
-            != stat_identity(&manifest)
         || metadata_identity(&handle)? != cache_identity
     {
         return Err(unknown("owner/cache provenance changed during inspection"));
+    }
+    if let Some((name, expected)) = &manifest {
+        if &stat_identity(&stat_child(&owner_handle, OsStr::new(name)).map_err(unknown)?)
+            != expected
+        {
+            return Err(unknown("owner/cache provenance changed during inspection"));
+        }
+    }
+    if manifest.is_none()
+        && super::go_cache_owner(&owner).map_err(unknown)? != (owner.clone(), None)
+    {
+        return Err(unknown(
+            "standalone Go cache provenance changed during inspection",
+        ));
     }
     // A directory may be observed through two physical names (for example a
     // same-device bind alias). Project its identity back to all scanned names

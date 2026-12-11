@@ -70,6 +70,34 @@ impl CargoChildProbes {
         Ok(candidate)
     }
 }
+fn pruned_discovery_name(name: &OsStr) -> bool {
+    matches!(
+        name.to_str(),
+        Some(
+            "node_modules"
+                | ".git"
+                | ".hg"
+                | ".svn"
+                | ".venv"
+                | "venv"
+                | "__pycache__"
+                | ".pnpm-store"
+                | ".next"
+                | ".nuxt"
+                | ".turbo"
+                | "Pods"
+                | "DerivedData"
+        )
+    )
+}
+fn discovery_pruned(scope: &Path, path: &Path) -> bool {
+    path.strip_prefix(scope).is_ok_and(|relative| {
+        relative
+            .components()
+            .any(|part| pruned_discovery_name(part.as_os_str()))
+    })
+}
+
 fn discovery_depth(scope: &Path, path: &Path) -> Option<usize> {
     let relative = path.strip_prefix(scope).ok()?;
     relative
@@ -125,7 +153,7 @@ impl AgentCleanup {
         }
         let wait = args["waitMs"].as_u64().unwrap_or(2000);
         if wait > 2000 {
-            return Err("waitMs must be at most2000".into());
+            return Err("waitMs must be at most 2000".into());
         }
         // Cheap lexical checks on request thread. Native validation and volume
         // queries occur on the worker, so unavailable mounts cannot stall RPC.
@@ -172,7 +200,7 @@ impl AgentCleanup {
         cancel: bool,
     ) -> Result<Value, String> {
         if wait_ms > 2000 {
-            return Err("waitMs must be at most2000".into());
+            return Err("waitMs must be at most 2000".into());
         }
         let mut value = if cancel {
             self.cancel(operation)?
@@ -282,7 +310,9 @@ impl AgentCleanup {
             let mut seen = HashSet::new();
             let hints = historical_hints(&scope, &mut receipt);
             for path in hints.into_iter().chain(std::iter::once(scope.clone())) {
-                if let Some(depth) = discovery_depth(&scope, &path) {
+                if let Some(depth) =
+                    discovery_depth(&scope, &path).filter(|_| !discovery_pruned(&scope, &path))
+                {
                     queue.push_back((path, depth));
                 }
             }
@@ -505,9 +535,7 @@ impl AgentCleanup {
                         }
                     };
                     let name = entry.file_name();
-                    if name.to_str().is_none()
-                        || matches!(name.to_str(), Some(".git" | ".svn" | ".hg"))
-                    {
+                    if name.to_str().is_none() || pruned_discovery_name(&name) {
                         unknown += 1;
                         continue;
                     }
@@ -1219,6 +1247,7 @@ fn historical_hints(scope: &Path, receipt: &mut Value) -> Vec<PathBuf> {
             .map(|row| PathBuf::from(row.path))
             .filter(|p| {
                 p != scope
+                    && !discovery_pruned(scope, p)
                     && discovery_depth(scope, p).is_some_and(|depth| depth <= DISCOVERY_DEPTH)
             })
             .take(64)
@@ -1822,6 +1851,82 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn node_modules_ocean_does_not_exhaust_discovery_or_hide_sibling_rust_target() {
+        let f = Owned::new(1);
+        let ocean = f.root.join("node_modules");
+        fs::create_dir(&ocean).unwrap();
+        for index in 0..6_000 {
+            fs::File::create(ocean.join(index.to_string())).unwrap();
+        }
+        let goal = f
+            .service
+            .reclaim_with_before(
+                &json!({"scope":f.root,"targetAvailableBytes":f.unattainable(),"waitMs":0}),
+                || Ok(()),
+            )
+            .unwrap();
+        let result = f.wait(goal["operationId"].as_str().unwrap());
+        assert_eq!(result["deletedFiles"], 1, "{result}");
+        assert!(
+            result["coverage"]["directoryEntriesExamined"]
+                .as_u64()
+                .unwrap()
+                < 20,
+            "{result}"
+        );
+        assert!(ocean.join("0").is_file());
+        assert!(discovery_pruned(&f.root, &ocean.join("target/debug")));
+        assert!(!discovery_pruned(&ocean, &ocean.join("target/debug")));
+
+        let explicit = ocean.join("new-project");
+        let artifact = explicit.join("target/debug/fresh.o");
+        fs::create_dir_all(artifact.parent().unwrap()).unwrap();
+        fs::write(
+            explicit.join("Cargo.toml"),
+            b"[package]\nname='owned'\nversion='0.0.0'\n",
+        )
+        .unwrap();
+        fs::write(&artifact, b"owned fixture").unwrap();
+        // Remove only the fixture noise so the explicitly requested scope has
+        // room to search. The name itself must not cause pruning.
+        for index in 0..6_000 {
+            fs::remove_file(ocean.join(index.to_string())).unwrap();
+        }
+        let goal = f
+            .service
+            .reclaim_with_before(
+                &json!({"scope":ocean,"targetAvailableBytes":f.unattainable(),"waitMs":0}),
+                || Ok(()),
+            )
+            .unwrap();
+        let result = f.wait(goal["operationId"].as_str().unwrap());
+        assert_eq!(result["deletedFiles"], 1, "{result}");
+        assert!(!artifact.exists());
+    }
+
+    #[test]
+    fn standalone_go_cache_is_discovered_from_exact_cache_and_parent_scope() {
+        let f = Owned::new(1);
+        let parent = f.root.join("Library/Caches");
+        let cache = parent.join("go-build");
+        fs::create_dir_all(cache.join("ab")).unwrap();
+        fs::write(cache.join("trim.txt"), b"0").unwrap();
+        let artifact = cache.join("ab").join(format!("ab{}-d", "1".repeat(62)));
+        for scope in [&cache, &parent] {
+            fs::write(&artifact, b"synthetic Go artifact").unwrap();
+            let goal = f.service.reclaim_with_before(
+                &json!({"scope":scope,"targetAvailableBytes":f.unattainable(),"providers":["go_build_cache"],"waitMs":0}),
+                || Ok(())
+            ).unwrap();
+            let result = f.wait(goal["operationId"].as_str().unwrap());
+            assert_eq!(result["deletedFiles"], 1, "{result}");
+            assert!(!artifact.exists());
+            assert!(cache.join("trim.txt").is_file());
+            assert!(f.target.join("debug/deps/0.o").is_file());
+        }
+    }
+
     #[test]
     fn disabled_rust_provider_does_not_probe_or_delete_rust_targets() {
         let f = Owned::new(1);
