@@ -1,5 +1,15 @@
 # Cublet changelog
 
+## 0.6.6 · 2026-12-11
+
+- Fix real-host macOS process reference guards that caused Rust and Go build-cache cleanups to fail with zero bytes deleted when terminals (`/usr/bin/login`, `/bin/ps`), exiting zombie processes (`SZOMB`), or unrelated processes with deleted working directories were running. Active build detection, symlink/rename vnode checks, and fail-closed protections for arbitrary processes remain intact.
+- Support standalone macOS Go build caches (`~/Library/Caches/go-build`) in both `cleanup_preview`/`cleanup_execute` and `reclaim_space` without requiring a `go.mod`/`go.work` ancestor, while retaining Go 1.25 cached executable subdirectories and active `go build` sessions safely.
+- Prune dependency and VCS directories (such as `node_modules`, `.git`, `.venv`, and `.pnpm-store`) during multi-repo Rust/Go cache discovery so large project workspaces do not exhaust the entry budget prematurely, and return explicit bounds (`0..=2000`) when `waitMs` validation fails.
+- Switch the default AI Connection MCP profile from 2-tool Compact mode to 16-tool Full mode (`--mcp --allow-cleanup`) so connected agents can use Cublet's fast disk scan, growth comparison, cache preview/cleanup, and reviewed app uninstall out of the box (preserving read-only opt-in for existing read-only setups).
+- Upgrade the bundled `cublet` Agent Skill with goal-driven cleanup tiers (exhausting verified rebuildable L1 dev caches and L2 redundant build outputs before ever surfacing L3 personal media/WeChat/stateful stores), tighter APFS/growth accounting, and complete Codex/Claude Code CLI setup snippets.
+
+Available for Apple Silicon and Intel Macs running macOS 13 or later.
+
 ## 0.6.5 · 2026-12-09
 
 - Serve deep-directory drill-downs, wide-folder pagination, and disk capacity reads in Space Explorer directly from the local SQLite index. In paired M4 Pro benchmarks, repeated deep drill-downs drop from 408 ms to 0.37 ms, cold-reopen deep drill-downs from 418 ms to 0.75 ms, and 5,000-item folder pagination from 130 ms to 29 ms.
