@@ -27,7 +27,8 @@ metadata:
 
 - Inspect `tools/list`. **Full (recommended)** `--mcp --allow-cleanup` gives 16 macOS tools for storage, scans, growth, cache cleanup and uninstall. Full `cleanup_status` takes `jobId`. Omit `--allow-cleanup` for 14 read-only/preview tools.
 - **Optional Compact** `--mcp --profile cleanup --allow-cleanup` gives `reclaim_space` and `cleanup_status` (status only without cleanup permission). Status takes `operationId`. Both take integer `waitMs` **0–2000**, default `2000`. If scans/growth/uninstall are requested in Compact, give the exact Full switch command from the reference and offer bounded next steps. Never invent tools or fall back to unbounded `du`/`find`.
-- If disconnected, check `/Applications/Cublet.app/Contents/Resources/bin/cublet-cleaner` or the equivalent in `~/Applications`. If still in Downloads, move the app into Applications and launch once. If absent, use `brew install --cask undertone0809/tap/cublet` or cublet.cc.
+- **Standalone macOS** supports the same profiles without Cublet.app. Install with `brew install undertone0809/tap/cublet-mcp` or use the standalone `cublet-cleaner` binary. Run `cublet-cleaner --doctor`, `--install-skill`, or `--print-config codex` as needed. Only the user may run `cublet-cleaner --set-disposition permanent|trash` locally. Never run it for them.
+- For the desktop installation, check `/Applications/Cublet.app/Contents/Resources/bin/cublet-cleaner` or the equivalent in `~/Applications`. If still in Downloads, move the app into Applications and launch once. If absent, use `brew install --cask undertone0809/tap/cublet` or cublet.cc.
 - Provide copy-pasteable Codex or Claude Code setup from the [MCP tools and setup reference](references/mcp-tools.md), or open **Cublet → AI connections → Connection instructions**. Launching the updated app from Applications refreshes its managed Skill in the client. `cublet-cleaner --skill` prints the embedded guide.
 
 ## Measure what changed

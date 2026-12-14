@@ -7,10 +7,18 @@
 Open-source (MIT) macOS 13+ disk space analyzer powered by a native **Rust scanner**, local **SQLite scan-diff history**, and a **local stdio MCP server (`cublet-cleaner`)**.
 
 ```sh
+# Desktop App + MCP
 brew install --cask undertone0809/tap/cublet
+
+# Standalone MCP kernel only (no Desktop App, ~6.6 MB native Rust binary)
+brew install undertone0809/tap/cublet-mcp
+cublet-cleaner --doctor && cublet-cleaner --print-config codex --allow-cleanup
 ```
 
 *Apple Silicon & Intel · Signed & notarized · [Direct DMG download](https://cublet.cc/#download) · [APFS guide](https://cublet.cc/guides/apfs-purgeable-space/) · [Launch article](https://cublet.cc/blog/mac-disk-space/) · [Help](https://cublet.cc/help/) · [Release notes](https://cublet.cc/changelog/)*
+
+- **Sub-second FSEvents incremental scans & live sync**: Persistent macOS FSEvents catch-up + compact LZ4 directory tree (`CUBT v1`, 5M+ dirs) keep Space Explorer fresh in the background, turning repeat refreshes on 11M-entry developer disks from ~99 s down to sub-second incremental updates.
+- **Standalone MCP kernel option**: Don't want a desktop app? Install `undertone0809/tap/cublet-mcp` to get all 16 Full MCP tools (including reviewed app uninstall) in one zero-Electron Rust binary, plus `--install-skill`, `--print-config`, `--doctor`, and `--set-disposition`.
 
 - **Growth diff**: Compare two saved scans of the same scope to pinpoint what actually spiked — not just what is largest today.
 - **Safe local MCP cleanup**: In 6 paired APFS development evaluations vs. shell cleanup loops (same Codex config), `cublet-cleaner` used **~73% less recovery time**, **58–66% fewer total tokens**, and **31–50% fewer workload tokens** — with explicit user authorization and active-build protection.

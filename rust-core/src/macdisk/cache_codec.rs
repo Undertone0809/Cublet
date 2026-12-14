@@ -1011,3 +1011,100 @@ fn derived_fields_match_native_path_components() {
         }
     }
 }
+
+// A barrier with no changed paths advances the measurement and history IDs.
+// Reuse the exact sealed CUBC tables, including file coverage and absence proof.
+pub(super) fn reheader(
+    path: &Path,
+    previous: &str,
+    cache: &Cache,
+    limit: u64,
+) -> Option<(Vec<u8>, Option<fs::File>)> {
+    let mut file = open_cache_file(path)?;
+    if !is_binary(&mut file)? {
+        return None;
+    }
+    let size = file.metadata().ok()?.len();
+    let parts = sections(&mut file, size)?;
+    let bytes = parts.header.read(&mut file)?;
+    let header = decode_header(&bytes)?;
+    if header.key != cache.key
+        || header.snapshot.scan_id != previous
+        || header.snapshot.roots != cache.snapshot.roots
+    {
+        return None;
+    }
+    let proof = header
+        .navigation_absence_v1
+        .and_then(|raw| serde_json::from_str::<String>(raw.get()).ok());
+    let mut encoded = serde_json::to_vec(&HeaderRef {
+        version: CACHE_VERSION,
+        navigation_index_seal: header.navigation_index_seal.as_deref()?,
+        navigation_projection_omitted: None,
+        navigation_absence_v1: proof.as_deref(),
+        key: &cache.key,
+        snapshot: &cache.snapshot,
+        index_complete: header.index_complete,
+    })
+    .ok()?;
+    let can_clone = encoded.len() <= bytes.len() && size <= limit;
+    if can_clone {
+        encoded.resize(bytes.len(), b' ');
+    }
+    let len = 12 + encoded.len() as u64 + size - parts.header.after();
+    if len > limit {
+        return None;
+    }
+    let mut data = Vec::with_capacity(len as usize);
+    data.extend_from_slice(&MAGIC);
+    data.extend_from_slice(&CACHE_VERSION.to_le_bytes());
+    data.extend_from_slice(&(encoded.len() as u32).to_le_bytes());
+    data.extend_from_slice(&encoded);
+    let offset = data.len() + 4;
+    file.seek(SeekFrom::Start(parts.header.after())).ok()?;
+    (&mut file)
+        .take(size - parts.header.after())
+        .read_to_end(&mut data)
+        .ok()?;
+    if data.len() as u64 != len {
+        return None;
+    }
+    header.check_index_seal(&data[offset..offset + parts.index.length as usize])?;
+    Some((data, can_clone.then_some(file)))
+}
+
+// Whitespace at the end of a JSON header is valid in every CUBC v4 reader.
+// Leave enough room for a longer scan method and generation on the next run.
+pub(super) fn reserve_header(data: &mut Vec<u8>, limit: u64) {
+    const EXTRA: usize = 64;
+    if data.len() as u64 + EXTRA as u64 > limit || !data.starts_with(&MAGIC) {
+        return;
+    }
+    let size = u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
+    let end = 12 + size;
+    let len = data.len();
+    data.resize(len + EXTRA, 0);
+    data.copy_within(end..len, end + EXTRA);
+    data[end..end + EXTRA].fill(b' ');
+    data[8..12].copy_from_slice(&((size + EXTRA) as u32).to_le_bytes());
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn clone_for_header(source: &fs::File, temp: &Path) -> Option<fs::File> {
+    use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawFd};
+    let dst = std::ffi::CString::new(temp.as_os_str().as_bytes()).ok()?;
+    // SAFETY: source is the exact validated CUBC descriptor. fclonefileat
+    // creates an independent inode exclusively and never updates the source.
+    if unsafe { libc::fclonefileat(source.as_raw_fd(), libc::AT_FDCWD, dst.as_ptr(), 0) } != 0 {
+        return None;
+    }
+    let opened = fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(0x20000000 | libc::O_NONBLOCK)
+        .open(temp)
+        .ok();
+    if opened.is_none() {
+        let _ = fs::remove_file(temp);
+    }
+    opened
+}

@@ -79,6 +79,7 @@ fn dispatch_as<R: Payload>(method: &str, params: Value) -> Result<R, String> {
             )?;
             R::encode(())
         }
+        "get_disk_watch_status" => R::encode(crate::macdisk::get_disk_watch_status()),
         "disk_overview" => R::encode(crate::macdisk::disk_overview()?),
         "get_disk_cache_settings" => R::encode(crate::macdisk::get_disk_cache_settings()?),
         "set_disk_cache_limit" => R::encode(crate::macdisk::set_disk_cache_limit(parameter(
@@ -221,6 +222,7 @@ enum Response {
 }
 
 pub fn run() -> Result<(), String> {
+    crate::macdisk::enable_background_watcher();
     let stdin = io::stdin();
     let stdout = io::BufWriter::new(io::stdout().lock());
     run_stream(stdin.lock(), stdout)

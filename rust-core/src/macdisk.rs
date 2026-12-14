@@ -1,13 +1,15 @@
 //! Read-only, bounded Mac disk inventory. Byte totals use allocated filesystem blocks.
 use serde::{Deserialize, Serialize};
 mod cache_codec;
+mod compact_tree;
+mod fsevents;
 #[cfg(test)]
 use cache_codec::decode_cache_bytes;
 mod descriptors;
 use descriptors::{OpenSlot, ScanBudget};
 pub(crate) mod history;
 mod incremental;
-mod plist;
+pub(crate) mod plist;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 #[cfg(target_os = "macos")]
@@ -94,7 +96,34 @@ const fn scan_parameter(value: Option<&str>, fallback: usize, min: usize, max: u
 }
 
 fn scan_workers() -> usize {
-    let workers = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(1, 4));
+    let available = std::thread::available_parallelism().map_or(4, |n| n.get());
+    #[cfg(target_os = "macos")]
+    let cap = {
+        // /Applications release sweep (M4 Pro), three isolated runs per
+        // setting: 4=3.124s, 6=2.519s, 8=2.458s. ScanBudget also caps the
+        // actual pool against the process descriptor allowance.
+        let mut cores = 0u32;
+        let mut size = std::mem::size_of_val(&cores);
+        // SAFETY: the output is a writable u32 with its exact size, and the
+        // NUL-terminated sysctl name has static lifetime. No value is set.
+        let rc = unsafe {
+            libc::sysctlbyname(
+                c"hw.perflevel0.physicalcpu".as_ptr(),
+                (&mut cores as *mut u32).cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc == 0 && cores > 0 && size == std::mem::size_of::<u32>() {
+            (cores as usize).clamp(4, 8)
+        } else {
+            available.min(8)
+        }
+    };
+    #[cfg(not(target_os = "macos"))]
+    let cap = 4;
+    let workers = available.min(cap).max(1);
     let workers = scan_parameter(option_env!("MSM_BENCH_WORKERS"), workers, 1, 8);
     #[cfg(any(test, feature = "benchmark"))]
     if let Ok(override_value) = std::env::var("MSM_BENCH_WORKERS") {
@@ -529,7 +558,7 @@ struct Run {
     cancelled: AtomicBool,
     measurement_gap: AtomicBool,
     index: Mutex<ResidentDirectoryIndex>,
-    lazy_index: Option<LazyResidentIndex>,
+    lazy_index: OnceLock<LazyResidentIndex>,
     file_details: Mutex<FileDetails>,
     file_details_full: AtomicBool,
     file_detail_limit_mib: u64,
@@ -540,11 +569,25 @@ struct Run {
     finalization: Mutex<()>,
     finalized: AtomicBool,
     managed: bool,
+    compact: compact_tree::State,
     recorder: Mutex<Option<incremental::Recorder>>,
+}
+impl Run {
+    fn visible_to_foreground(&self) -> bool {
+        self.compact.background.is_none() || self.finalized.load(Ordering::Acquire)
+    }
 }
 struct LazyResidentIndex {
     locator: cache_codec::IndexLocator,
     state: Mutex<LazyIndexState>,
+}
+impl LazyResidentIndex {
+    fn new(locator: cache_codec::IndexLocator) -> Self {
+        Self {
+            locator,
+            state: Mutex::new(LazyIndexState::Pending),
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LazyIndexState {
@@ -561,7 +604,7 @@ fn ensure_resident_index_with_storage(
     run: &Run,
     lock_storage: impl FnOnce() -> Result<CacheStorageGuard<'static>, String>,
 ) -> bool {
-    let Some(lazy) = &run.lazy_index else {
+    let Some(lazy) = run.lazy_index.get() else {
         return true;
     };
     let Ok(state) = lazy.state.lock() else {
@@ -1568,7 +1611,9 @@ fn cache_files(directory: &Path, clean_stale_temporary: bool) -> std::io::Result
                 .is_some_and(|name| name == "history.catalog");
         let is_index = path.file_name().is_some_and(|name| {
             let name = name.to_string_lossy();
-            name.ends_with(".index.sqlite") || name.contains(".index.sqlite-")
+            name.ends_with(".tree.cubt")
+                || name.ends_with(".index.sqlite")
+                || name.contains(".index.sqlite-")
         });
         let is_temporary = path.extension().is_some_and(|e| e == "tmp");
         if !(is_snapshot || is_index || is_temporary) {
@@ -1667,6 +1712,14 @@ fn trim_cache_directory_with_policy(
         }
         if keep.is_some_and(|keep| {
             path == keep
+                || (keep.to_string_lossy().ends_with(".partial.json")
+                    && (path == keep.with_extension("").with_extension("json")
+                        || path == keep.with_extension("").with_extension("tree.cubt")))
+                || (keep.extension().is_some_and(|e| e == "json")
+                    && path == keep.with_extension("tree.cubt"))
+                || (keep.to_string_lossy().ends_with(".tree.cubt")
+                    && path.with_extension("tree.cubt") == keep
+                    && path.extension().is_some_and(|e| e == "json"))
                 || (keep.to_string_lossy().ends_with(".index.sqlite")
                     && path
                         .to_string_lossy()
@@ -1811,7 +1864,11 @@ fn write_cache(key: &str, run: &Run, partial: bool) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        // Repeated chmod can generate an event on the cache's parent,
+        // outside the internal path filter, during every auto-publication.
+        if !fs::metadata(parent).is_ok_and(|m| m.permissions().mode() & 0o7777 == 0o700) {
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
     }
     static NEXT_WRITE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let write_id = NEXT_WRITE.fetch_add(1, Ordering::Relaxed);
@@ -1837,18 +1894,36 @@ fn write_cache(key: &str, run: &Run, partial: bool) -> bool {
     };
     let protected_files: Vec<_> = files
         .into_iter()
-        .filter(|file| file.path == path || protected_baselines.contains(&file.path))
+        .filter(|file| {
+            file.path == path
+                || file.path == path.with_extension("tree.cubt")
+                || protected_baselines.contains(&file.path)
+        })
         .collect();
     let budget = configured_cache_limit() * MIB - CATALOG_RESERVE_BYTES;
     // Compact the successor if necessary. Keep the old endpoint and either
     // comparison baseline readable even if a later write or rename fails.
     let publication_allowance =
         budget.saturating_sub(cache_allocated_bytes(&protected_files) + 128 * 1024) / 2;
-    let Some(data) = cache_bytes_with_projection(
-        &mut value,
-        publication_allowance.min(MAX_CACHE_FILE_BYTES),
-        !partial && run.managed,
-    ) else {
+    let unchanged = run
+        .compact
+        .unchanged_from
+        .lock()
+        .unwrap()
+        .clone()
+        .filter(|_| !partial);
+    let limit = publication_allowance.min(MAX_CACHE_FILE_BYTES);
+    let data = if let Some(previous) = &unchanged {
+        cache_codec::reheader(&path, previous, &value, limit)
+    } else {
+        cache_bytes_with_projection(&mut value, limit, !partial && run.managed).map(|mut bytes| {
+            if !partial && run.managed && cfg!(target_os = "macos") {
+                cache_codec::reserve_header(&mut bytes, limit);
+            }
+            (bytes, None)
+        })
+    };
+    let Some((data, source)) = data else {
         return false;
     };
     let reservation = (data.len() as u64)
@@ -1876,8 +1951,23 @@ fn write_cache(key: &str, run: &Run, partial: bool) -> bool {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let Ok(mut file) = options.open(&temp) else {
-        return false;
+    #[cfg(target_os = "macos")]
+    let cloned = source
+        .as_ref()
+        .and_then(|f| cache_codec::clone_for_header(f, &temp));
+    #[cfg(not(target_os = "macos"))]
+    let cloned = source.and(None::<fs::File>);
+    let (mut file, payload) = match cloned {
+        Some(file) => {
+            let end = 12 + u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
+            (file, &data[..end])
+        }
+        None => {
+            let Ok(file) = options.open(&temp) else {
+                return false;
+            };
+            (file, data.as_slice())
+        }
     };
     use std::io::Write;
     let newer_checkpoint_exists = partial
@@ -1896,7 +1986,7 @@ fn write_cache(key: &str, run: &Run, partial: bool) -> bool {
     // Keep the last complete generation before publishing the replacement. The
     // registry lock keeps the writer current, and readers only see whole files.
     let published = !newer_checkpoint_exists
-        && file.write_all(&data).is_ok()
+        && file.write_all(payload).is_ok()
         && file.sync_all().is_ok()
         && (partial || archive_previous_cache(key, &path, &scan_id, write_id))
         && fs::rename(&temp, &path).is_ok();
@@ -1905,6 +1995,14 @@ fn write_cache(key: &str, run: &Run, partial: bool) -> bool {
         return false;
     }
     if !partial {
+        // A reheader replaces the inode. Bind lazy navigation to the new
+        // file while publication still holds the namespace storage lock.
+        if unchanged.is_some() {
+            if let Some((_, Some(locator))) = cache_codec::read_reopen(&path) {
+                let _ = run.lazy_index.set(LazyResidentIndex::new(locator));
+            }
+        }
+        run.compact.persist(&path, budget);
         // Avoid keeping a second full index copy for every past scan.
         reg.cached.clear();
         if !reg.runs.contains_key(&scan_id) {
@@ -1917,7 +2015,7 @@ fn write_cache(key: &str, run: &Run, partial: bool) -> bool {
     true
 }
 fn archive_previous_cache(key: &str, path: &Path, scan_id: &str, write_id: u64) -> bool {
-    let Some(existing) = read_cache_at(path, key, false) else {
+    let Some(existing) = read_reopened_cache_at(path, key, false).map(|c| c.value) else {
         return true;
     };
     if existing.snapshot.scan_id == scan_id {
@@ -1973,15 +2071,16 @@ fn run_from_reopened_cache(reopened: ReopenedCache, allow_protected: bool) -> Ar
         finalization: Mutex::new(()),
         finalized: AtomicBool::new(true),
         managed: false,
+        compact: compact_tree::State::default(),
         recorder: Mutex::new(None),
         file_details: Mutex::new(cached.file_details),
         file_details_full: AtomicBool::new(true),
         file_detail_limit_mib: configured_cache_limit(),
         index: Mutex::new(cached.index.into()),
-        lazy_index: locator.map(|locator| LazyResidentIndex {
-            locator,
-            state: Mutex::new(LazyIndexState::Pending),
-        }),
+        lazy_index: locator
+            .map(LazyResidentIndex::new)
+            .map(OnceLock::from)
+            .unwrap_or_default(),
         index_complete: AtomicBool::new(cached.index_complete),
     })
 }
@@ -2045,15 +2144,41 @@ fn finish_run(key: &str, run: &Run) {
             )
         })
         .unwrap_or_default();
+    if run.compact.background.is_some() && !complete {
+        // A failed silent patch must not displace a user checkpoint or
+        // become the newest cached measurement. Remove it before finalizing.
+        if let Ok(mut reg) = registry().lock() {
+            reg.runs.remove(&scan_id);
+        }
+        run.finalized.store(true, Ordering::Release);
+        clear_active(&scan_id);
+        return;
+    }
     let published = write_cache(key, run, !complete);
+    if !published && run.compact.background.is_some() {
+        if let Ok(mut reg) = registry().lock() {
+            reg.runs.remove(&scan_id);
+        }
+    }
     if complete && !published {
         if let Ok(mut snapshot) = run.snapshot.lock() {
             snapshot.history_save_failed = true;
         }
     }
     run.finalized.store(true, Ordering::Release);
+    if complete && published {
+        // Watch generation is a promise that cached lookup can see this run.
+        compact_tree::published(run);
+    }
     clear_active(&scan_id);
 }
+pub(crate) fn enable_background_watcher() {
+    compact_tree::enable_background_watcher();
+}
+pub(crate) fn get_disk_watch_status() -> impl Serialize {
+    compact_tree::watch_status()
+}
+
 pub fn start_disk_scan(path: Option<String>, refresh: bool) -> Result<DiskScan, String> {
     start_disk_scan_with_options(path, refresh, false)
 }
@@ -2072,7 +2197,7 @@ pub fn start_disk_scan_with_mode(
 ) -> Result<DiskScan, String> {
     match mode.as_deref().unwrap_or("auto") {
         "auto" => start_disk_scan_impl(path, refresh, allow_protected, None),
-        "full" => start_disk_scan_mode_impl(path, true, allow_protected, None, true),
+        "full" => start_disk_scan_mode_impl(path, true, allow_protected, None, true, None),
         _ => Err("Disk scan mode must be auto or full".into()),
     }
 }
@@ -2082,7 +2207,14 @@ fn start_disk_scan_impl(
     allow_protected: bool,
     inspect_source_id: Option<&str>,
 ) -> Result<DiskScan, String> {
-    start_disk_scan_mode_impl(path, refresh, allow_protected, inspect_source_id, false)
+    start_disk_scan_mode_impl(
+        path,
+        refresh,
+        allow_protected,
+        inspect_source_id,
+        false,
+        None,
+    )
 }
 fn start_disk_scan_mode_impl(
     path: Option<String>,
@@ -2090,6 +2222,7 @@ fn start_disk_scan_mode_impl(
     allow_protected: bool,
     inspect_source_id: Option<&str>,
     force_full: bool,
+    background: Option<&str>,
 ) -> Result<DiskScan, String> {
     loop {
         let roots = lexical_roots(path.clone(), allow_protected)?;
@@ -2097,6 +2230,14 @@ fn start_disk_scan_mode_impl(
         let mut registry = registry()
             .lock()
             .map_err(|_| "Disk scan registry unavailable")?;
+        if let Some(generation) = background {
+            if registry.active.is_some()
+                || registry.focused.is_some()
+                || !compact_tree::still_watching(generation)
+            {
+                return Err("Background scan superseded".into());
+            }
+        }
         // Observe the active status once. A worker may finish immediately after
         // this snapshot, but a running response remains safe to poll. Reading its
         // status twice could otherwise fall through to an older last-good cache.
@@ -2123,7 +2264,8 @@ fn start_disk_scan_mode_impl(
                 break;
             }
             // A checkpoint shares its source ID. Preserve the actual worker.
-            if (!refresh || inspect_source_id.is_some())
+            if run.compact.background.is_none()
+                && (!refresh || inspect_source_id.is_some())
                 && run.allow_protected == allow_protected
                 && snapshot.roots == roots.iter().map(|p| string(p)).collect::<Vec<_>>()
                 && !run.cancelled.load(Ordering::Relaxed)
@@ -2148,7 +2290,7 @@ fn start_disk_scan_mode_impl(
             let ready = registry
                 .runs
                 .values()
-                .filter(|run| run.allow_protected == allow_protected)
+                .filter(|run| run.allow_protected == allow_protected && run.visible_to_foreground())
                 .filter_map(|run| run.snapshot.lock().ok())
                 .filter(|snapshot| {
                     snapshot.roots == exact_roots && reusable_after_refresh(snapshot)
@@ -2185,7 +2327,9 @@ fn start_disk_scan_mode_impl(
                     .lock()
                     .map_err(|_| "Disk scan unavailable")?
                     .clone();
-                if registry.runs.len() >= MAX_RESIDENT_RUNS {
+                if registry.runs.len() >= MAX_RESIDENT_RUNS
+                    && !registry.runs.contains_key(&snapshot.scan_id)
+                {
                     let active = registry.active.clone();
                     let focused = registry.focused.clone();
                     registry.runs.retain(|id, _| {
@@ -2193,7 +2337,15 @@ fn start_disk_scan_mode_impl(
                             || Some(id.as_str()) == inspect_source_id
                     });
                 }
-                registry.runs.entry(snapshot.scan_id.clone()).or_insert(run);
+                let run = registry
+                    .runs
+                    .entry(snapshot.scan_id.clone())
+                    .or_insert(run)
+                    .clone();
+                drop(registry);
+                if inspect_source_id.is_none() {
+                    compact_tree::reopen(&run);
+                }
                 return Ok(snapshot);
             }
         }
@@ -2217,6 +2369,19 @@ fn start_disk_scan_mode_impl(
                         .and_then(|id| registry.runs.get(id))
                         .is_some_and(|active| contains_target(active))
             });
+        if background.is_none()
+            && registry
+                .active
+                .as_ref()
+                .and_then(|id| registry.runs.get(id))
+                .is_some_and(|r| r.compact.background.is_some())
+        {
+            // A manual scan arriving during auto-sync gets priority as soon
+            // as the pending publication is complete, never a busy error.
+            drop(registry);
+            std::thread::sleep(Duration::from_millis(10));
+            continue;
+        }
         if (registry.active.is_some() || registry.focused.is_some()) && !focused {
             drop(registry);
             if let (Some(source), Some(target)) = (&source, roots.first()) {
@@ -2224,7 +2389,12 @@ fn start_disk_scan_mode_impl(
             }
             return Err("A disk scan is already running; cancel it and wait for cancellation before starting another".into());
         }
-        let roots = validated_roots_with_options(path.clone(), allow_protected)?;
+        let roots =
+            validated_roots_with_options(path.clone(), allow_protected).inspect_err(|reason| {
+                if let Some(id) = background {
+                    compact_tree::fail_full(id, reason.clone());
+                }
+            })?;
         if let (Some(source), Some(target)) = (&source, roots.first()) {
             validate_inspection_target(source, target)?;
         }
@@ -2271,7 +2441,7 @@ fn start_disk_scan_mode_impl(
             cancelled: AtomicBool::new(false),
             measurement_gap: AtomicBool::new(false),
             index: Mutex::new(DirectoryIndex::new().into()),
-            lazy_index: None,
+            lazy_index: OnceLock::new(),
             file_details: Mutex::new(FileDetails::default()),
             file_details_full: AtomicBool::new(false),
             file_detail_limit_mib: configured_cache_limit(),
@@ -2282,6 +2452,7 @@ fn start_disk_scan_mode_impl(
             finalization: Mutex::new(()),
             finalized: AtomicBool::new(false),
             managed: true,
+            compact: compact_tree::State::new(background, inspect_source_id.is_some()),
             recorder: Mutex::new(None),
         });
         // Retain a bounded number of past scans; completed snapshots remain in the on-disk cache.
@@ -2289,6 +2460,9 @@ fn start_disk_scan_mode_impl(
             let active = registry.active.clone();
             let focused = registry.focused.clone();
             registry.runs.retain(|id, _| {
+                if !force_full && inspect_source_id.is_none() && compact_tree::still_watching(id) {
+                    return true;
+                }
                 [active.as_ref(), focused.as_ref()].contains(&Some(id))
                     || Some(id.as_str()) == inspect_source_id
             });
@@ -2301,6 +2475,7 @@ fn start_disk_scan_mode_impl(
         registry.runs.insert(snapshot.scan_id.clone(), run.clone());
         drop(registry);
         let failed_run = run.clone();
+        let failed_key = key.clone();
         std::thread::Builder::new()
             .name("mac-disk-coordinator".into())
             .spawn(move || {
@@ -2313,7 +2488,11 @@ fn start_disk_scan_mode_impl(
                             snapshot.coverage_complete = false;
                             snapshot.fallback_reason = Some(error);
                         }
-                        run.finalized.store(true, Ordering::Relaxed);
+                        if run.compact.background.is_some() {
+                            finish_run(&key, &run);
+                            return;
+                        }
+                        run.finalized.store(true, Ordering::Release);
                         let scan_id = run.snapshot.lock().ok().map(|s| s.scan_id.clone());
                         if let Some(scan_id) = scan_id {
                             clear_active(&scan_id);
@@ -2326,11 +2505,12 @@ fn start_disk_scan_mode_impl(
                     let done = checkpoint_done.clone();
                     let checkpoint_run = run.clone();
                     let checkpoint_key = key.clone();
-                    scope.spawn(move || {
+                    let checkpoint = scope.spawn(move || {
                         let mut last = Instant::now();
                         while !done.load(Ordering::Relaxed) {
                             std::thread::park_timeout(Duration::from_millis(250));
-                            if last.elapsed() >= CHECKPOINT_INTERVAL
+                            if checkpoint_run.compact.background.is_none()
+                                && last.elapsed() >= CHECKPOINT_INTERVAL
                                 && !done.load(Ordering::Relaxed)
                             {
                                 write_cache(&checkpoint_key, &checkpoint_run, true);
@@ -2361,6 +2541,7 @@ fn start_disk_scan_mode_impl(
                         }
                     }
                     checkpoint_done.store(true, Ordering::Relaxed);
+                    checkpoint.thread().unpark();
                 });
                 finish_run(&key, &run);
             })
@@ -2370,7 +2551,11 @@ fn start_disk_scan_mode_impl(
                     snapshot.freshness = "partial".into();
                     snapshot.coverage_complete = false;
                 }
-                clear_active(&snapshot.scan_id);
+                if background.is_some() {
+                    finish_run(&failed_key, &failed_run);
+                } else {
+                    clear_active(&snapshot.scan_id);
+                }
                 format!("Cannot start disk scan: {e}")
             })?;
         return Ok(snapshot);
@@ -2392,7 +2577,7 @@ pub fn get_disk_scan(scan_id: String) -> Result<DiskScan, String> {
     if snapshot.status == "running" {
         snapshot.elapsed_ms = now_ms().saturating_sub(snapshot.started_at_ms);
     } else {
-        if !run.finalized.load(Ordering::Acquire) {
+        if run.managed || !run.finalized.load(Ordering::Acquire) {
             // Returning a terminal status tells Electron it can release the active scan.
             // Join publication, then read back the outcome of the attempted save.
             let key = cache_key(
@@ -2985,7 +3170,7 @@ fn lookup_cached_disk_scan(
     let mut matching: Vec<_> = reg
         .runs
         .values()
-        .filter(|run| run.allow_protected == allow_protected)
+        .filter(|run| run.allow_protected == allow_protected && run.visible_to_foreground())
         .filter_map(|run| {
             run.snapshot
                 .lock()
@@ -3012,6 +3197,17 @@ fn lookup_cached_disk_scan(
         } else {
             snapshot.cache_hit = true;
             snapshot.cache_age_ms = now_ms().saturating_sub(snapshot.updated_at_ms);
+        }
+        if retain_scan_id.is_none()
+            && !reusable_only
+            && reusable_snapshot(&snapshot)
+            && !compact_tree::still_watching(&snapshot.scan_id)
+        {
+            let run = reg.runs.get(&snapshot.scan_id).cloned();
+            drop(reg);
+            if let Some(run) = run {
+                compact_tree::reopen(&run);
+            }
         }
         return Ok(Some(snapshot));
     }
@@ -3040,7 +3236,11 @@ fn lookup_cached_disk_scan(
                 || Some(id.as_str()) == retain_scan_id
         });
     }
-    reg.runs.insert(snapshot.scan_id.clone(), run);
+    reg.runs.insert(snapshot.scan_id.clone(), run.clone());
+    drop(reg);
+    if retain_scan_id.is_none() {
+        compact_tree::reopen(&run);
+    }
     Ok(Some(snapshot))
 }
 fn source_run(scan_id: &str) -> Result<Arc<Run>, String> {
@@ -3363,6 +3563,18 @@ fn directory_page_from_reader(
         }
         (snapshot.scan_id.clone(), snapshot.updated_at_ms)
     };
+    if !unresolved.is_empty() {
+        if let Some(rows) = compact_tree::layer(run, Path::new(&parent_path)) {
+            unresolved.retain_mut(|item| {
+                if let Some(row) = rows.get(&item.path) {
+                    apply_summary(item, row);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+    }
     if !unresolved.is_empty() && ensure_resident_index(run) {
         let index = run
             .index
@@ -3420,6 +3632,9 @@ fn validate_inspection_target(run: &Run, path: &Path) -> Result<(), String> {
 pub fn get_disk_scan_view(scan_id: String, path: String) -> Result<DiskScan, String> {
     let run = source_run(&scan_id)?;
     let requested = source_directory_path(&run, &path)?;
+    if let Some(view) = compact_tree::view(&run, &requested) {
+        return view;
+    }
     let sqlite_first = lazy_snapshot_must_fall_back(&run, &requested)?;
     let attempted = if sqlite_first {
         match sqlite_snapshot_view(&run, &requested) {
@@ -3446,7 +3661,7 @@ pub fn get_disk_scan_view(scan_id: String, path: String) -> Result<DiskScan, Str
 }
 
 fn lazy_snapshot_must_fall_back(run: &Run, requested: &Path) -> Result<bool, String> {
-    let Some(lazy) = &run.lazy_index else {
+    let Some(lazy) = run.lazy_index.get() else {
         return Ok(false);
     };
     let path = string(requested);
@@ -4254,6 +4469,7 @@ struct ScanJob {
 struct DirectoryFrame {
     path: PathBuf,
     reader: DirectoryReader,
+    compact_id: Option<u32>,
     inventory: Option<incremental::Layer>,
     slot: Option<OpenSlot>,
 }
@@ -4331,6 +4547,7 @@ impl DirectoryFrame {
             Ok(Self {
                 path: path.to_path_buf(),
                 reader: DirectoryReader::Standard(fs::read_dir(path)?),
+                compact_id: None,
                 inventory: None,
                 slot,
             })
@@ -4376,6 +4593,7 @@ impl DirectoryFrame {
                     return Ok(Self {
                         path: path.to_path_buf(),
                         reader: DirectoryReader::Bulk(reader),
+                        compact_id: None,
                         inventory: None,
                         slot,
                     })
@@ -4389,6 +4607,7 @@ impl DirectoryFrame {
         Ok(Self {
             path: path.to_path_buf(),
             reader: DirectoryReader::Portable(bulk::PortableDirectory::from_file(file)?),
+            compact_id: None,
             inventory: None,
             slot,
         })
@@ -5884,6 +6103,7 @@ fn attach_split(
 }
 
 struct ScanWorker {
+    shard: Option<compact_tree::Shard>,
     recorder: Option<incremental::Recorder>,
     layers: Vec<incremental::Layer>,
     scratch: PathBuf,
@@ -5893,6 +6113,11 @@ struct ScanWorker {
 impl ScanWorker {
     fn new(run: &Run) -> Self {
         Self {
+            shard: run
+                .compact
+                .recording
+                .load(Ordering::Relaxed)
+                .then(Default::default),
             recorder: run
                 .recorder
                 .lock()
@@ -6071,6 +6296,7 @@ fn read_child(
         path: parent,
         reader,
         inventory,
+        compact_id,
         ..
     } = frame;
     let child = match reader.next_child()? {
@@ -6169,6 +6395,9 @@ fn read_child(
     }
     if meta.directory {
         return Some(ChildStep::Directory(path.get().to_path_buf(), meta));
+    }
+    if let (Some(shard), Some(id)) = (&mut worker.shard, *compact_id) {
+        shard.file(id, parent, name, &meta);
     }
     if let Some(layer) = inventory {
         layer.observe_child(name, &meta);
@@ -6365,6 +6594,12 @@ fn scan_subtree(
                             }
                             parent.anchor.as_ref()?.clone()
                         };
+                        if let Some(shard) = &mut worker.shard {
+                            let reader = &stack.last().unwrap().reader;
+                            if let Some(id) = reader.compact_id {
+                                shard.anchor(id, &reader.path);
+                            }
+                        }
                         let parent = attach_split(&mut stack, split_parent.clone());
                         parent.reserve();
                         if publish_live {
@@ -6426,6 +6661,13 @@ fn scan_subtree(
             };
             match opened {
                 Ok(mut reader) => {
+                    if let Some(shard) = &mut worker.shard {
+                        reader.compact_id = shard.begin(
+                            &path,
+                            &meta,
+                            stack.last().and_then(|p| p.reader.compact_id),
+                        );
+                    }
                     reader.inventory = worker.layer(&path, &meta);
                     stack.push(ActiveDirectory {
                         reader,
@@ -6715,6 +6957,7 @@ fn record_exclusion_with(
     kind: &str,
     message: &str,
 ) {
+    run.compact.exclude(path, kind, message);
     if kind == "unreadable" {
         // This must survive the bounded issue list and an absent optional index.
         run.measurement_gap.store(true, Ordering::Relaxed);
@@ -6736,6 +6979,11 @@ fn scan_with_incremental(
     key: &str,
     force_full: bool,
 ) {
+    // Unmanaged audits and portable builds retain the SQLite implementation.
+    if cfg!(target_os = "macos") && run.managed {
+        compact_tree::scan(run, roots, workers, key, force_full);
+        return;
+    }
     let path = cache_file(key).map(|path| path.with_extension("index.sqlite"));
     let mut session = path.as_deref().and_then(|path| {
         incremental::Session::begin_audit(
@@ -6758,8 +7006,7 @@ fn scan_with_incremental(
         }
         *run.recorder.lock().unwrap() = Some(session.recorder());
     }
-    // FSEvents cannot prove query synchronization on macOS. Every fresh result
-    // therefore comes from this single complete native metadata walk.
+    // A portable audit cannot assume that an event service is present.
     let traversed = scan_roots_with_workers(run.clone(), roots, workers);
     if let Ok(mut target) = run.recorder.lock() {
         *target = None;
@@ -6931,6 +7178,9 @@ fn queue_root(
         }
         s.entries.push(row);
     }
+    if let Some(shard) = &mut worker.shard {
+        children.compact_id = shard.begin(root, &meta, None);
+    }
     children.inventory = worker.layer(root, &meta);
     let rules = ChildRules::new(root, run.allow_protected, worker.home.as_deref());
     let mut last = Instant::now();
@@ -6979,6 +7229,9 @@ fn queue_root(
         worker.publish(run, &mut p);
     }
     if done {
+        if let Some(shard) = &mut worker.shard {
+            shard.finish(run);
+        }
         worker.close_layer(children.inventory.take());
         worker.flush_layers();
     }
@@ -7166,6 +7419,9 @@ fn scan_queue(run: &Run, roots: &[PathBuf], seen: &Mutex<HardlinkOwners>, queue:
         );
     }
     worker.flush_layers();
+    if let Some(shard) = &mut worker.shard {
+        shard.finish(run);
+    }
 }
 
 fn scan_roots_with_workers(run: Arc<Run>, roots: Vec<PathBuf>, workers: usize) -> bool {
@@ -7431,7 +7687,7 @@ mod tests {
             cancelled: AtomicBool::new(false),
             measurement_gap: AtomicBool::new(false),
             index: Mutex::new(DirectoryIndex::new().into()),
-            lazy_index: None,
+            lazy_index: OnceLock::new(),
             file_details: Mutex::new(FileDetails::default()),
             file_details_full: AtomicBool::new(false),
             file_detail_limit_mib: configured_cache_limit(),
@@ -7442,6 +7698,7 @@ mod tests {
             finalization: Mutex::new(()),
             finalized: AtomicBool::new(false),
             managed: false,
+            compact: compact_tree::State::default(),
             recorder: Mutex::new(None),
         })
     }
@@ -9317,7 +9574,7 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
     // Cache fixtures share registry, history catalog state and header-read counters.
-    static CACHE_TEST_LOCK: Mutex<()> = Mutex::new(());
+    pub(super) static CACHE_TEST_LOCK: Mutex<()> = Mutex::new(());
     fn cache_value(key: &str, run: &Run) -> Cache {
         let mut snapshot = run.snapshot.lock().unwrap().clone();
         snapshot.treemap_entries.clear();
@@ -9331,7 +9588,7 @@ mod tests {
         }
     }
     fn lazy_index_state(run: &Run) -> LazyIndexState {
-        *run.lazy_index.as_ref().unwrap().state.lock().unwrap()
+        *run.lazy_index.get().unwrap().state.lock().unwrap()
     }
 
     fn unsealed_v4_header(bytes: &[u8]) -> Vec<u8> {
@@ -10870,6 +11127,41 @@ mod tests {
             .collect();
         assert!(retained[0] > 0 && retained[0] < retained[1] && retained[1] < retained[2]);
     }
+    #[test]
+    fn foreground_open_never_reuses_a_disposable_background_worker() {
+        let _guard = CACHE_TEST_LOCK.lock().unwrap();
+        let root = home()
+            .unwrap()
+            .join(format!("background-open-{}", now_ms()));
+        let key = cache_key(std::slice::from_ref(&root), true);
+        let cached = fixture_run(&root);
+        let old = unique_id(&cached, "published");
+        {
+            let mut snapshot = cached.snapshot.lock().unwrap();
+            snapshot.status = "complete".into();
+            snapshot.freshness = "verified".into();
+        }
+        let mut worker = fixture_run(&root);
+        Arc::get_mut(&mut worker).unwrap().compact = compact_tree::State::new(Some(&old), false);
+        let pending = unique_id(&worker, "disposable");
+        let previous = {
+            let mut reg = registry().lock().unwrap();
+            reg.cached.insert(key.clone(), cache_value(&key, &cached));
+            reg.runs.insert(pending.clone(), worker.clone());
+            reg.active.replace(pending.clone())
+        };
+        let opened = start_disk_scan_with_options(Some(string(&root)), false, true).unwrap();
+        assert_eq!(opened.scan_id, old);
+        worker.snapshot.lock().unwrap().status = "cancelled".into();
+        finish_run(&key, &worker);
+        assert!(source_run(&pending).is_err());
+        assert_eq!(get_disk_scan(opened.scan_id).unwrap().status, "complete");
+        let mut reg = registry().lock().unwrap();
+        reg.active = previous;
+        reg.runs.remove(&old);
+        reg.cached.remove(&key);
+    }
+
     #[test]
     fn cache_only_scope_lookup_has_no_worker_side_effects_on_miss_or_hit() {
         let _guard = CACHE_TEST_LOCK.lock().unwrap();

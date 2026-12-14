@@ -261,21 +261,10 @@ impl Server {
                 if self.applications.is_none() {
                     self.applications = Some(crate::application_mcp::ApplicationSession::launch()?);
                 }
-                let result = self
-                    .applications
+                self.applications
                     .as_mut()
                     .expect("session exists")
-                    .call(name, args);
-                if result
-                    .as_ref()
-                    .err()
-                    .is_some_and(|error| error.is_transport())
-                {
-                    // Drop kills/reaps the companion and discards untrusted
-                    // buffered tails. Business errors keep current plans alive.
-                    self.applications = None;
-                }
-                result.map_err(|error| error.message())
+                    .call(name, args)
             }
             "scan" => {
                 self.executing.retain(|id| {
@@ -795,6 +784,87 @@ fn send_response(output: &mut impl Write, response: &Value) -> io::Result<()> {
     output.write_all(&encoded)?;
     output.write_all(b"\n")?;
     output.flush()
+}
+
+// These local CLI operations deliberately live outside Server::call and tools().
+pub fn set_local_disposition(value: &str) -> Result<(), String> {
+    use crate::cleanup_disposition::{self, Mode};
+    let mode = match value {
+        "trash" => Mode::Trash,
+        "permanent" => Mode::Permanent,
+        _ => return Err("Expected --set-disposition permanent|trash".into()),
+    };
+    cleanup_disposition::set(mode)?;
+    println!("Cleanup disposition set to {value}.");
+    Ok(())
+}
+
+pub fn doctor() -> Result<(), String> {
+    use std::fs;
+    let exe = std::env::current_exe()
+        .and_then(fs::canonicalize)
+        .map_err(|e| e.to_string())?;
+    let mode = if crate::skill::bundled_resources(&exe).is_some() {
+        "bundled"
+    } else {
+        "standalone"
+    };
+    let root = if cfg!(any(debug_assertions, feature = "benchmark")) {
+        std::env::var_os("MSM_DISK_CACHE_ROOT").map(std::path::PathBuf::from)
+    } else {
+        None
+    }
+    .or_else(dirs::cache_dir)
+    .ok_or("Cannot locate cache directory")?;
+    let cache = root.join("com.zeeland.codex-storage-manager/agent-disk-scans");
+    println!(
+        "Cublet Cleaner {} ({mode})\nExecutable: {}\nCache directory: {}",
+        server_version(),
+        exe.display(),
+        cache.display()
+    );
+    let disposition = crate::cleanup_disposition::get();
+    match &disposition {
+        Ok(d) => println!(
+            "Cleanup disposition: {}",
+            if d.mode == crate::cleanup_disposition::Mode::Trash {
+                "trash"
+            } else {
+                "permanent"
+            }
+        ),
+        Err(e) => println!("Cleanup disposition: unavailable ({e})"),
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Match the desktop's permissions.cjs sentinel. No contents, folder
+        // enumeration, system-owned database or folder consent prompts.
+        let sentinel = dirs::home_dir()
+            .ok_or("Cannot locate home directory")?
+            .join("Library/Application Support/com.apple.TCC/TCC.db");
+        let probe = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK)
+            .open(sentinel);
+        match probe {
+            Ok(f) if f.metadata().is_ok_and(|m| m.is_file()) => {
+                println!("Full Disk Access: appears available (protected file probe)")
+            }
+            other => {
+                let status = if other.is_err_and(|e| e.raw_os_error() == Some(libc::EPERM)) {
+                    "access denied"
+                } else {
+                    "unknown (probe unavailable)"
+                };
+                println!("Full Disk Access: {status}");
+                println!("Next step: In System Settings → Privacy & Security → Full Disk Access, enable the app launching Cublet (your terminal or MCP client) and reopen it.");
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    println!("Full Disk Access: macOS only");
+    disposition.map(|_| ())
 }
 
 #[cfg(test)]

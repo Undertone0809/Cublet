@@ -1,5 +1,15 @@
 # Cublet changelog
 
+## 0.7.0 · 2026-12-14
+
+- **Standalone headless MCP kernel (`cublet-cleaner`) with zero desktop dependency**: Port application discovery, uninstall previews, execution, and retry receipts into pure Rust inside `cublet-cleaner`, so all 16 Full MCP tools (and 2 Compact tools) run natively from a single ~6.6 MB signed macOS binary without installing `Cublet.app` or Electron. Install standalone via `brew install undertone0809/tap/cublet-mcp` or the standalone macOS tarball.
+- **Headless CLI & embedded Agent Skill**: Add `cublet-cleaner --install-skill`, `--print-config [claude-code|codex|cursor|json]`, `--doctor`, `--set-disposition permanent|trash` (local CLI only, never exposed as an MCP tool), `--version`, and `--help`, with both `SKILL.md` and `references/mcp-tools.md` embedded inside the binary.
+- **macOS FSEvents persistent incremental scan engine & compact `CUBT v1` tree**: Replace full-filesystem re-walks on refresh with native CoreServices FSEvents catch-up (`kFSEventStreamCreateFlagFullHistory` + same-volume barrier synchronization) backed by an LZ4-compressed parent-ID directory arena (`CUBT v1`) capable of retaining 5,000,000+ directories without dropping the index on large developer disks.
+- **Background live sync in Space Explorer**: Keep a lightweight native FSEvents watcher running while Cublet is open, automatically applying incremental patches in the background and refreshing the displayed treemap without blocking navigation or forcing foreground spinners. Explicit **Complete rescan** remains available in Scan Details.
+- **Faster cold scans & verified real-host speedups**: Scale native `getattrlistbulk` concurrency up to 8 workers on multi-core Apple Silicon Macs. On an Apple M4 Pro: `/Applications` (628k files / 123k dirs) drops from 3.52 s repeat refresh in 0.6.6 to 55 ms live incremental refresh (64x faster) and 92 ms cold-reopen incremental catch-up; a full Home + Applications scope (8.86M files / 2.10M dirs) drops from 99.3 s in 0.6.6 to 53.8 s cold scan and 607 ms live incremental refresh (~163x faster).
+
+Available for Apple Silicon and Intel Macs running macOS 13 or later (both Desktop App and standalone MCP kernel).
+
 ## 0.6.6 · 2026-12-11
 
 - Fix real-host macOS process reference guards that caused Rust and Go build-cache cleanups to fail with zero bytes deleted when terminals (`/usr/bin/login`, `/bin/ps`), exiting zombie processes (`SZOMB`), or unrelated processes with deleted working directories were running. Active build detection, symlink/rename vnode checks, and fail-closed protections for arbitrary processes remain intact.

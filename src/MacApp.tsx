@@ -36,15 +36,18 @@ import {
   getDiskScanView,
   inspectDiskDirectory,
   getCachedDiskScan,
+  getDiskWatchStatus,
   cancelDiskScan,
   diskInvoke,
   type DiskEntry,
   type DiskOverview,
   type DiskScan,
   type DiskScanMode,
+  type DiskWatchStatus,
   type ApplicationSearchResult,
   type DiskApplication,
 } from "./lib/disk-api";
+import { pollDiskWatch, watchingScope } from "./lib/disk-watch";
 import { useI18n } from "./lib/i18n";
 import { needsScanRefresh, readScanFreshness, recordScanRefresh, SCAN_FRESHNESS_KEY } from "./lib/scan-freshness";
 
@@ -135,6 +138,9 @@ export default function MacApp() {
   const [overview, setOverview] = useState<DiskOverview | null>(null);
   const [sourceScan, setSourceScan] = useState<DiskScan | null>(null);
   const [viewScan, setViewScan] = useState<DiskScan | null>(null);
+  const [watchStatus, setWatchStatus] = useState<DiskWatchStatus | null>(null);
+  const lastWatchGeneration = useRef(0);
+  const liveSync = watchingScope(watchStatus, sourceScan, sourceProtection.current);
   const [refreshSnapshot, setRefreshSnapshot] = useState<{ workerId: string; scan: DiskScan }>();
   const refreshReplacement = useRef<{ workerId: string; oldId: string } | undefined>(undefined);
   const previousResult = !viewScan && refreshSnapshot?.workerId === sourceScan?.scanId &&
@@ -629,6 +635,53 @@ export default function MacApp() {
     if (page === "explorer") void refreshCapacity();
     if (page === "settings") void checkPermissions();
   }, [page]);
+  useEffect(() => {
+    if (page !== "explorer" || activeIds.length > 0) return;
+    let cancelled = false;
+    let polling = false;
+    const syncWatch = async () => {
+      const current = scanRef.current;
+      if (polling || !current || current.status !== "complete") return;
+      const round = generation.current;
+      const allowProtected = sourceProtection.current;
+      const drilledPath = viewPathRef.current;
+      const isCurrent = () => !cancelled && alive.current && !gate.current &&
+        generation.current === round && document.visibilityState === "visible" &&
+        scanRef.current === current && sourceProtection.current === allowProtected &&
+        viewPathRef.current === drilledPath;
+      polling = true;
+      try {
+        await pollDiskWatch({
+          current, allowProtected, drilledPath, isCurrent,
+          lastGeneration: lastWatchGeneration.current,
+          readStatus: getDiskWatchStatus, readCache: getCachedDiskScan, readView: getDiskScanView,
+          showStatus: setWatchStatus,
+          adopt: (latest, view) => {
+            rememberSource(current);
+            setCurrentScan(latest);
+            if (view) applyView(view);
+            void refreshCapacity();
+          },
+          acknowledge: (value) => { lastWatchGeneration.current = value; },
+        });
+      } catch {
+        // Watch status polling is best-effort and must not interrupt foreground browsing.
+      } finally {
+        polling = false;
+      }
+    };
+    void syncWatch();
+    const interval = setInterval(() => void syncWatch(), 5000);
+    const onVisible = () => {
+      if (document.visibilityState === "visible") void syncWatch();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [page, activeIds.length, sourceScan?.scanId]);
   const home = overview?.defaultRoots.find(
     (r) => r.path !== "/Applications",
   )?.path;
@@ -1006,9 +1059,19 @@ export default function MacApp() {
           : showDirectory && !running
           ? tr("目录明细 · 文件夹占用来自扫描结果", "Directory listing · folder sizes from scan results")
           : scan
-          ? `${scannedItemCount}${running ? ` · ${tr("后台统计占用", "Measuring disk usage in background")}` : scan.status === "cancelled" ? ` · ${scan.cacheHit ? tr("未完成缓存", "Partial cache") : tr("已停止", "Stopped")}` : scan.status === "failed" ? ` · ${tr("扫描失败", "Scan failed")}` : scan.cacheHit ? ` · ${tr("缓存", "Cached")}` : ""}`
+          ? `${scannedItemCount}${running ? ` · ${tr("后台统计占用", "Measuring disk usage in background")}` : scan.status === "cancelled" ? ` · ${scan.cacheHit ? tr("未完成缓存", "Partial cache") : tr("已停止", "Stopped")}` : scan.status === "failed" ? ` · ${tr("扫描失败", "Scan failed")}` : scan.cacheHit ? ` · ${tr("缓存", "Cached")}` : scan.scanMethod === "incremental" ? ` · ${tr("增量更新", "Incremental")} ${scan.elapsedMs < 1000 ? `${Math.max(1, Math.round(scan.elapsedMs))}ms` : `${(scan.elapsedMs / 1000).toFixed(1)}s`}` : ""}`
           : tr("准备扫描…", "Preparing scan…")}
         {page === "explorer" && !showDirectory && scan?.viewPath && !openingPath && <span>{tr("索引视图", "Index view")}</span>}
+        {page === "explorer" && !running && !activeId && !openingPath && liveSync && (
+          <span
+            title={tr(
+              "正在后台监听目录变化并自动增量同步，点击扫描详情可手动执行完整重扫",
+              "Watching directory changes in the background for automatic incremental updates. Open Scan details to run a complete rescan.",
+            )}
+          >
+            {tr("实时同步", "Live sync")}
+          </span>
+        )}
         {activeId && !running && !openingPath && <span>{tr("后台分析中", "Analyzing in background")}</span>}
       </span>
       {overview && (
@@ -1455,6 +1518,14 @@ export default function MacApp() {
             </p>
           )}
           {sourceScan?.scanMethod && <p>{tr("更新方式：", "Scan method: ")}{sourceScan.scanMethod === "incremental" ? tr("增量更新", "Incremental update") : sourceScan.scanMethod === "validated-reuse" ? tr("核查后复用索引", "Metadata audit + index reuse") : sourceScan.scanMethod === "cached" ? tr("缓存结果", "Cached result") : tr("完整扫描", "Complete scan")}</p>}
+          {liveSync && (
+            <p>
+              {tr(
+                "后台监听：已开启（文件变化将在后台自动增量同步）",
+                "Background watch: active (file changes sync incrementally in the background)",
+              )}
+            </p>
+          )}
           {(freshness === "partial" || freshness === "updating") && <p>{running
             ? tr("正在更新结果。完成前继续显示上次可用数据，可随时停止扫描。", "Updating results. Previous available data stays visible; you can stop the scan at any time.")
             : tr("本次更新尚未完成，显示的数据未全部验证。重试扫描可继续更新。", "This update is incomplete and its results have not all been verified. Retry the scan to update them.")}</p>}

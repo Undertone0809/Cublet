@@ -1,14 +1,18 @@
 # Cublet Cleaner MCP Tools and Setup Reference
 
-Cublet bundles a local stdio MCP server inside `Cublet.app`:
+Cublet Cleaner runs locally over stdio as a standalone binary or inside `Cublet.app`.
 
-- Recommended executable: `/Applications/Cublet.app/Contents/Resources/bin/cublet-cleaner` (or `~/Applications/Cublet.app/Contents/Resources/bin/cublet-cleaner`)
+- Bundled executable: `/Applications/Cublet.app/Contents/Resources/bin/cublet-cleaner` (or `~/Applications/Cublet.app/Contents/Resources/bin/cublet-cleaner`)
 - Compatible alias: `/Applications/Cublet.app/Contents/Resources/bin/codex-core`
 - Local-only: no HTTP endpoint and no telemetry. Scans, SQLite history, and cleanup receipts stay on the local Mac. Paths and metadata returned through MCP are visible to the client's chosen AI provider.
 
 ## Install & First-Run Check
 
-- Install via Homebrew: `brew install --cask undertone0809/tap/cublet` (or download from `https://cublet.cc`).
+- **Standalone** — `brew install undertone0809/tap/cublet-mcp` or put the standalone `cublet-cleaner` binary on PATH. No desktop app or Electron is required. Run `cublet-cleaner --doctor` to check Full Disk Access, cache location and disposition.
+- `cublet-cleaner --install-skill` installs the guide and reference for Agents, Codex and Claude. Use `--target agents|codex|claude` for one client. Only use `--force` to intentionally replace an unmanaged Skill.
+- `cublet-cleaner --print-config claude-code|codex|cursor|json` defaults to Full preview. Add `--allow-cleanup` for execution or `--profile cleanup` for Compact. In the examples below, standalone users can replace the bundled path with `cublet-cleaner`.
+- **User only** — choose `cublet-cleaner --set-disposition trash` or `cublet-cleaner --set-disposition permanent` in a local terminal, or use desktop Settings. Agents must never change the mode. Permanent deletion is irreversible.
+- **Desktop** — install via Homebrew: `brew install --cask undertone0809/tap/cublet` (or download from `https://cublet.cc`).
 - Move `Cublet.app` into `/Applications` (or `~/Applications`) and launch it once. Moving it out of `~/Downloads` enables automatic Skill snapshot syncing across detected clients.
 - GUI instructions: open **Cublet → AI connections → Connection instructions**.
 
@@ -112,13 +116,13 @@ Always inspect `tools/list` in the active session to see which profile is loaded
 | Tool | Required flag | Key arguments & contract |
 | --- | --- | --- |
 | `search_applications` | always | Optional `query`, `refresh`, `offset`, `limit`. Read-only discovery distinguishing copies by exact path. |
-| `get_cleanup_disposition` | always | No arguments. Reads desktop Settings mode (`permanent` or `trash`). |
+| `get_cleanup_disposition` | always | No arguments. Reads the shared local mode (`permanent` or `trash`). |
 | `preview_app_uninstall` | always | `paths` (exact app bundle paths), optional `retryPlanId`. Read-only plan listing bundle and optional related files; app-name-only `Application Support` matches start unchecked — always disclose their exact path, size, and shared-data risk before asking to execute. |
 | `execute_app_uninstall` | `--allow-cleanup` | `planId`, `selectedIds`, `mode` (must match the preview's active mode), `confirmed: true`. Executes only authorized items; stale plans or mode changes require a fresh preview. |
 
 ## CLI Skill Inspection and Updates
 
 - `cublet-cleaner --skill` prints the exact `SKILL.md` embedded into the installed binary with a `[cublet:skill] version <version>` header and `[cublet:skill] end of guide` trailer.
-- `cublet-cleaner --skill-path` prints the verified canonical resource directory inside the installed `Cublet.app` bundle.
-- `cublet-cleaner --mcp-version` prints the packaged App version.
+- `cublet-cleaner --skill-path` prints the verified canonical resource directory inside `Cublet.app` or under `<prefix>/share/cublet/skills/cublet`. For a bare binary use `--install-skill`.
+- `cublet-cleaner --version` (alias `--mcp-version`) prints the server version.
 - When an installed `Cublet.app` in `/Applications/Cublet.app` or `~/Applications/Cublet.app` updates and launches, it atomically publishes the new skill snapshot under `~/.local/share/cublet/releases/` and switches `~/.local/share/cublet/skills/cublet` so linked agent directories (`~/.agents/skills/cublet` and detected client directories) stay up to date automatically without clobbering custom user directories.

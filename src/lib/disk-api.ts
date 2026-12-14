@@ -99,6 +99,18 @@ export async function diskInvoke<T>(
   return window.electronAPI.invoke<T>(method, params);
 }
 export const diskOverview = () => diskInvoke<DiskOverview>("disk_overview");
+export type DiskWatchStatus = {
+  watching: boolean;
+  scanId: string;
+  allowProtected: boolean;
+  roots: string[];
+  dirtyCount: number;
+  lastSyncedAtMs: number;
+  lastScanMethod: NonNullable<DiskScan["scanMethod"]> | "";
+  autoSyncedGeneration: number;
+};
+export const getDiskWatchStatus = () =>
+  diskInvoke<DiskWatchStatus>("get_disk_watch_status");
 export type DiskScanMode = "auto" | "full";
 export const startDiskScan = (
   path?: string,

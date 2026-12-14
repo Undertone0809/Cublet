@@ -1,4 +1,6 @@
-//! Read one top-level Info.plist field without starting a native helper.
+//! Plist readers for fast bundle lookup and typed macOS metadata.
+#[cfg(target_os = "macos")]
+pub(crate) mod cf;
 use std::borrow::Cow;
 
 const KEY: &str = "CFBundleIdentifier";
@@ -8,12 +10,12 @@ const MAX_OBJECTS: usize = 1_000_000;
 #[cfg(test)]
 pub(super) const LATIN1_FIXTURE: &[u8] = b"<?xml version='1.0' encoding='ISO-8859-1'?>\n<plist version='1.0'><dict><key>DisplayName</key><string>Caf\xe9</string><key>CFBundleIdentifier</key><string>com.example.latin</string></dict></plist>";
 
-pub(super) enum PlistLookup {
+pub(crate) enum PlistLookup {
     Recognized(Option<String>),
     Unsupported,
 }
 
-pub(super) fn bundle_identifier(data: &[u8]) -> PlistLookup {
+pub(crate) fn bundle_identifier(data: &[u8]) -> PlistLookup {
     if data.starts_with(b"bplist00") {
         return PlistLookup::Recognized(Binary::parse(data).and_then(|p| p.bundle_id()));
     }

@@ -7,10 +7,18 @@
 MIT 协议开源的 macOS 13+ 磁盘空间分析工具，内置原生 **Rust 扫描内核**、本地 **SQLite 扫描对比历史**与**本机 stdio MCP 服务（`cublet-cleaner`）**。
 
 ```sh
+# 桌面端 + 内置 MCP
 brew install --cask undertone0809/tap/cublet
+
+# 仅安装独立 MCP 内核（无需桌面端，约 6.6 MB 纯 Rust 单二进制）
+brew install undertone0809/tap/cublet-mcp
+cublet-cleaner --doctor && cublet-cleaner --print-config codex --allow-cleanup
 ```
 
 *支持 Apple 芯片与 Intel · Apple 签名公证 · [直接下载 DMG](https://cublet.cc/zh/#download) · [APFS 空间排查](https://cublet.cc/zh/guides/mac-deleted-files-no-space/) · [工具对比](https://cublet.cc/zh/compare/daisydisk-vs-cublet/) · [安装与帮助](https://cublet.cc/help/) · [版本记录](https://cublet.cc/changelog/)*
+
+- **亚秒级 FSEvents 增量扫描与后台实时同步**：基于 macOS 原生 FSEvents 持久追赶与紧凑 LZ4 目录树索引（`CUBT v1`，支持 500 万+ 目录），后台静默同步文件变更；千万级文件开发机重复刷新从近百秒压至亚秒级。
+- **可选独立 MCP 内核**：不想装桌面端？直接通过 `undertone0809/tap/cublet-mcp` 仅装零 Electron 依赖的纯 Rust 单二进制，全部 16 个完整 MCP 工具（含应用卸载预览/执行）开箱即用，自带 `--install-skill`、`--print-config`、`--doctor` 与 `--set-disposition`。
 
 - **Growth 增量对比**：对比同一范围的两次已保存扫描，直接定位近期暴涨的目录，而不只是看今天谁最大。
 - **安全本机 MCP 清理**：在 APFS 受控开发评测（6 组配对对比、同款 Codex 配置）中，对比 Agent 直接跑 Shell 循环，`cublet-cleaner` **空间回收用时约少 73%**、**总 token 少 58–66%**、**工作量 token 少 31–50%**；执行前需明确授权范围并保护活跃构建。
