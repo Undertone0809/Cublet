@@ -3,9 +3,17 @@
 //! handed across queues require full paths during the final merge.
 use super::*;
 use std::ffi::OsStr;
+mod capture;
 mod codec;
+mod dense;
+use dense::DenseDir;
+mod hardlinks;
 mod patch;
+mod publication;
+mod trace;
 mod watch;
+pub(super) use capture::{DenseCapture, DenseMark};
+pub(super) use publication::{join_persistence, persistence_busy, queue_tree, retire_predecessors};
 pub(super) use watch::{enable_background_watcher, watch_status};
 
 const ROOT: u32 = u32::MAX;
@@ -31,8 +39,10 @@ struct CompactDir {
     alive: bool,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Alias {
+    #[serde(default = "hardlinks::unknown_parent")]
+    parent: u32,
     path: PathBuf,
     dev: u64,
     ino: u64,
@@ -51,6 +61,14 @@ struct TreeMeta {
     captured_at_ms: u64,
     scan_id: String,
     hardlink_aliases: Vec<Alias>,
+    #[serde(skip)]
+    hardlink_index: OnceLock<Arc<hardlinks::HardlinkIndex>>,
+    #[serde(skip)]
+    dense_dirs: dense::DenseDirLedger,
+    #[serde(skip)]
+    body_digest: OnceLock<[u8; 32]>,
+    #[serde(skip)]
+    links: OnceLock<Arc<Links>>,
     exclusions: Vec<DiskIssue>,
     top_large_files: Vec<DiskEntry>,
     // Best possible rank of a file omitted from the bounded reserve.
@@ -68,10 +86,16 @@ pub(super) struct CompactTree {
 #[derive(Default)]
 pub(super) struct State {
     pub(super) recording: AtomicBool,
+    pub(super) trace: trace::Trace,
+    pub(super) memory_only: AtomicBool,
+    pub(super) last_flush: Mutex<Option<Instant>>,
+    pub(super) details_pending: AtomicBool,
+    pub(super) shared_index: AtomicBool,
+    retired: AtomicBool,
     shards: Mutex<Vec<Shard>>,
+    captured_dense: Mutex<dense::DenseDirLedger>,
     issues: Mutex<Vec<DiskIssue>>,
     tree: Mutex<Option<Arc<CompactTree>>>,
-    links: OnceLock<Links>,
     pub(super) unchanged_from: Mutex<Option<String>>,
     drained: Mutex<Option<String>>,
     pub(super) background: Option<String>,
@@ -126,7 +150,7 @@ fn sample(rows: &mut Vec<DiskEntry>, parent: &Path, name: &OsStr, bytes: u64, lo
     let path = parent.join(name);
     if rows.len() >= SAMPLE_RESERVE {
         let last = rows.last().unwrap();
-        if bytes == last.allocated_bytes && path.as_path() >= Path::new(&last.path) {
+        if bytes == last.allocated_bytes && path.to_string_lossy().as_ref() >= last.path.as_str() {
             return;
         }
     }
@@ -177,6 +201,7 @@ impl CompactTree {
         d.direct_files += 1;
         if meta.links > 1 {
             self.meta.hardlink_aliases.push(Alias {
+                parent: id,
                 path: parent.join(name),
                 dev: meta.device,
                 ino: meta.inode,
@@ -244,9 +269,13 @@ impl CompactTree {
         // Merge root segments before the descendant work they delegated.
         segments.sort_unstable_by_key(|v| (!tree.meta.roots.contains(v.4), v.0));
         let mut anchors = HashMap::new();
+        // Each shard records aliases against its own directory IDs. Only
+        // retain a segment offset for remapping these IDs after the merge.
+        let mut offsets = vec![Vec::new(); shards.len()];
         for (_, i, start, end, path) in segments {
             let shard = &shards[i];
             let base = tree.dirs.len();
+            offsets[i].push((start, base));
             let parent = if tree.meta.roots.contains(path) {
                 ROOT
             } else {
@@ -279,7 +308,16 @@ impl CompactTree {
                 tree.dirs.push(d);
             }
         }
-        for mut s in shards {
+        for (mut s, mut segments) in shards.into_iter().zip(offsets) {
+            if !s.tree.meta.hardlink_aliases.is_empty() {
+                segments.sort_unstable();
+                for a in &mut s.tree.meta.hardlink_aliases {
+                    let local = a.parent as usize;
+                    let i = segments.partition_point(|&(start, _)| start <= local);
+                    let (start, base) = *segments.get(i.checked_sub(1)?)?;
+                    a.parent = (base + (local - start)).try_into().ok()?;
+                }
+            }
             tree.meta
                 .hardlink_aliases
                 .append(&mut s.tree.meta.hardlink_aliases);
@@ -292,8 +330,9 @@ impl CompactTree {
         tree.meta.sample_limit = tree.meta.top_large_files.get(SAMPLE_RESERVE - 1).cloned();
         tree.meta.exclusions = std::mem::take(&mut *run.compact.issues.lock().ok()?);
         let links = Links::new(&tree);
-        tree.rollup(&links, None)?;
-        let totals = tree.totals();
+        tree.meta.hardlink_aliases.sort_unstable_by(Alias::compare);
+        tree.rollup()?;
+        let totals = tree.totals(&links);
         let s = run.snapshot.lock().ok()?;
         if (
             totals.allocated,
@@ -370,40 +409,25 @@ impl CompactTree {
             .collect::<Vec<_>>();
         treemap_extra_rows(&s.roots, &s.entries, rows.iter())
     }
-    fn totals(&self) -> Totals {
+    fn totals(&self, links: &Links) -> Totals {
         let mut result = Totals::default();
-        for d in self.dirs.iter().filter(|d| d.alive && d.parent == ROOT) {
-            result.merge(d.totals(true));
+        for &id in &links.roots {
+            result.merge(self.dirs[id as usize].totals(true));
         }
         result
     }
-    fn rollup(&mut self, links: &Links, mut details: Option<&mut FileDetails>) -> Option<()> {
+    fn rollup(&mut self) -> Option<()> {
         for d in &mut self.dirs {
             d.rollup_alloc = d.direct_alloc;
             d.rollup_logical = d.direct_logical;
             d.rollup_files = d.direct_files;
             d.rollup_dirs = 1;
         }
-        self.meta
-            .hardlink_aliases
-            .sort_unstable_by(|a, b| (a.dev, a.ino, &a.path).cmp(&(b.dev, b.ino, &b.path)));
-        let mut prev = None;
-        for a in &self.meta.hardlink_aliases {
-            let key = (a.dev, a.ino);
-            let owner = prev != Some(key);
-            if let Some(row) = details
-                .as_deref_mut()
-                .and_then(|f| f.rows.get_mut(a.path.to_str()?))
-            {
-                *row = if owner { (a.alloc, a.logical) } else { (0, 0) };
-            }
-            if owner {
-                let id = links.find(self, a.path.parent()?)?;
-                let d = &mut self.dirs[id as usize];
-                d.rollup_alloc = d.rollup_alloc.checked_add(a.alloc)?;
-                d.rollup_logical = d.rollup_logical.checked_add(a.logical)?;
-                prev = Some(key);
-            }
+        for &owner in &self.meta.hardlinks().owners {
+            let a = &self.meta.hardlink_aliases[owner as usize];
+            let d = self.dirs.get_mut(a.parent as usize)?;
+            d.rollup_alloc = d.rollup_alloc.checked_add(a.alloc)?;
+            d.rollup_logical = d.rollup_logical.checked_add(a.logical)?;
         }
         for id in (0..self.dirs.len()).rev() {
             let d = self.dirs[id];
@@ -448,39 +472,24 @@ impl CompactTree {
             self.dirs[next] = d;
             next += 1;
         }
+        for alias in &mut self.meta.hardlink_aliases {
+            alias.parent = map[alias.parent as usize];
+        }
+        self.meta.hardlink_index.take();
         self.dirs.truncate(next);
         self.name_arena.truncate(offset);
     }
-    fn external_links_unchanged(&self) -> bool {
-        // All aliases in a fully represented group are within the event
-        // scope. Only groups with external names require an extra stat.
-        self.meta
-            .hardlink_aliases
-            .chunk_by(|a, b| (a.dev, a.ino) == (b.dev, b.ino))
-            .all(|group| {
-                let a = &group[0];
-                group.len() as u64 == a.links
-                    || InventoryMeta::read_with_budget(&a.path, None).is_ok_and(|m| {
-                        (m.device, m.inode, m.allocated, m.logical, m.links)
-                            == (a.dev, a.ino, a.alloc, a.logical, a.links)
-                            && !m.dataless
-                    })
-            })
-    }
     fn samples(&self) -> Vec<DiskEntry> {
         let mut rows = self.meta.top_large_files.clone();
-        let mut prev = None;
-        for a in &self.meta.hardlink_aliases {
-            if prev != Some((a.dev, a.ino)) && !a.symlink {
-                sample(
-                    &mut rows,
-                    a.path.parent().unwrap(),
-                    a.path.file_name().unwrap(),
-                    a.alloc,
-                    a.logical,
-                );
-            }
-            prev = Some((a.dev, a.ino));
+        for &owner in &self.meta.hardlinks().samples {
+            let a = &self.meta.hardlink_aliases[owner as usize];
+            sample(
+                &mut rows,
+                a.path.parent().unwrap(),
+                a.path.file_name().unwrap(),
+                a.alloc,
+                a.logical,
+            );
         }
         rows.truncate(MAX_LARGE_FILES);
         rows
@@ -593,8 +602,7 @@ impl State {
     }
     pub(super) fn persist(&self, path: &Path, budget: u64) {
         let tree_path = path.with_extension("tree.cubt");
-        let guard = self.tree.lock().unwrap();
-        let Some(tree) = guard.as_ref() else {
+        let Some(tree) = self.tree.lock().unwrap().clone() else {
             return;
         };
         if let Some(previous) = self.unchanged_from.lock().unwrap().as_ref() {
@@ -605,16 +613,50 @@ impl State {
         let Some(dir) = path.parent() else {
             return;
         };
-        // save() writes a temporary sibling before rename. Both allocations
-        // count against the same budget until publication completes.
-        let Ok(files) = cache_files(dir, false) else {
-            return;
-        };
-        let available = budget.saturating_sub(cache_allocated_bytes(&files) + 8192);
-        if tree.save(&tree_path, available).is_err() {
-            // This is a rebuildable companion. A stale generation must never
-            // masquerade as the just-published snapshot.
+        let saved = tree.save_with_admission(&tree_path, budget, |needed| {
+            let target = budget
+                .checked_sub(needed + 64 * 1024)
+                .ok_or_else(|| std::io::Error::other("CUBT exceeds cache budget"))?;
+            let mut files = cache_files(dir, false)?;
+            if cache_allocated_bytes(&files) <= target {
+                return Ok(());
+            }
+            // Rotation can move the selected comparison into retained-*.
+            // Re-resolve its file after the new endpoint is published.
+            let key = cache_key(&tree.meta.roots, tree.meta.allow_protected);
+            let mut protected = vec![path.with_extension("previous.json")];
+            if cache_file(&key).as_deref() == Some(path) {
+                protected.extend(history::publication_baselines(
+                    &key,
+                    tree.meta.index_policy_version,
+                    tree.meta.captured_at_ms,
+                ));
+            }
+            // Don't discard other scopes' history for a replacement that
+            // cannot fit even if every evictable file is removed.
+            files.retain(|file| {
+                file.path == path || file.path == tree_path || protected.contains(&file.path)
+            });
+            if cache_allocated_bytes(&files) > target {
+                return Err(std::io::Error::other("No room for both CUBT generations"));
+            }
+            trim_cache_directory_with_policy(
+                dir,
+                Some(path),
+                target,
+                usize::MAX,
+                true,
+                &protected,
+            )?;
+            Ok(())
+        });
+        let dense_path = path.with_extension("dense.cubd");
+        if saved.is_err() {
+            // Never expose a stale companion as the just-published generation.
             let _ = fs::remove_file(tree_path);
+            let _ = fs::remove_file(dense_path);
+        } else if tree.persist_dense(&dense_path, budget).is_none() {
+            let _ = fs::remove_file(dense_path);
         }
     }
 }
@@ -628,6 +670,9 @@ fn load_for(run: &Run) -> Option<Arc<CompactTree>> {
     if let Some(tree) = run.compact.tree.lock().ok()?.clone() {
         return Some(tree);
     }
+    if run.compact.retired.load(Ordering::Acquire) {
+        return None;
+    }
     let s = run.snapshot.lock().ok()?.clone();
     if s.status != "complete"
         || s.index_policy_version != INDEX_POLICY_VERSION
@@ -638,17 +683,24 @@ fn load_for(run: &Run) -> Option<Arc<CompactTree>> {
     let roots = s.roots.iter().map(PathBuf::from).collect::<Vec<_>>();
     let path = cache_file(&cache_key(&roots, run.allow_protected))?.with_extension("tree.cubt");
     let _storage = cache_storage_lock().lock().ok()?;
+    if let Some(tree) = run.compact.tree.lock().ok()?.clone() {
+        return Some(tree);
+    }
     let tree = CompactTree::load(&path)?;
     if !matches_scope(&tree.meta, &roots, run.allow_protected, &s.scan_id) {
         return None;
     }
     let tree = Arc::new(tree);
-    *run.compact.tree.lock().ok()? = Some(tree.clone());
+    let mut slot = run.compact.tree.lock().ok()?;
+    if run.compact.retired.load(Ordering::Acquire) {
+        return None;
+    }
+    *slot = Some(tree.clone());
     Some(tree)
 }
 pub(super) fn layer(run: &Run, parent: &Path) -> Option<DirectoryIndex> {
     let tree = load_for(run)?;
-    let links = run.compact.links.get_or_init(|| Links::new(&tree));
+    let links = tree.meta.links.get_or_init(|| Arc::new(Links::new(&tree)));
     let id = links.find(&tree, parent)?;
     Some(
         links
@@ -661,8 +713,14 @@ pub(super) fn layer(run: &Run, parent: &Path) -> Option<DirectoryIndex> {
     )
 }
 pub(super) fn view(run: &Run, path: &Path) -> Option<Result<DiskScan, String>> {
+    if run.compact.retired.load(Ordering::Acquire) {
+        return resident_snapshot_view(run, path)
+            .ok()
+            .filter(|v| v.view_detail_complete)
+            .map(Ok);
+    }
     let tree = load_for(run)?;
-    let links = run.compact.links.get_or_init(|| Links::new(&tree));
+    let links = tree.meta.links.get_or_init(|| Arc::new(Links::new(&tree)));
     let id = links.find(&tree, path)?;
     let mut rows = HashMap::new();
     let mut todo = vec![(id, path.to_path_buf(), 0)];
@@ -680,47 +738,97 @@ pub(super) fn view(run: &Run, path: &Path) -> Option<Result<DiskScan, String>> {
     let s = run.snapshot.lock().ok()?;
     Some(snapshot_view_rows(&s, path, &rows.into(), false))
 }
-static REOPEN_REQUEST: AtomicUsize = AtomicUsize::new(0);
-pub(super) fn published(run: &Run) {
-    if !run.compact.inspection {
-        REOPEN_REQUEST.fetch_add(1, Ordering::AcqRel);
-    }
-    let method = run.snapshot.lock().unwrap().scan_method.clone();
-    if let Some(tree) = run.compact.tree.lock().unwrap().as_ref() {
-        watch::install(run, tree, &method);
-    }
-}
-pub(super) fn reopen(run: &Arc<Run>) {
-    if !watch::enabled() {
+// Publication and foreground selections are ordered by the registry lock.
+// A silent completion can advance its own scope but cannot select another.
+pub(super) fn published(reg: &mut Registry, run: &Run, snapshot: &DiskScan) {
+    if run.compact.inspection || reg.shutting_down {
         return;
     }
-    let request = REOPEN_REQUEST.fetch_add(1, Ordering::AcqRel) + 1;
-    let run = run.clone();
-    let _ = std::thread::Builder::new()
+    if let Some(source) = &run.compact.background {
+        if reg
+            .pending_reopen
+            .as_ref()
+            .and_then(|id| reg.runs.get(id))
+            .is_some_and(|selected| {
+                selected.allow_protected != run.allow_protected
+                    || selected.snapshot.lock().unwrap().roots != snapshot.roots
+            })
+        {
+            watch::retire(source);
+            return;
+        }
+    }
+    reg.pending_reopen = None;
+    if let Some(tree) = run.compact.tree.lock().unwrap().as_ref() {
+        watch::install(run, tree, &snapshot.scan_method);
+    }
+}
+
+pub(super) fn reopen(reg: &mut Registry, scan_id: &str) {
+    if reg.pending_reopen.as_deref() == Some(scan_id) {
+        return;
+    }
+    reg.reopen_sequence = reg.reopen_sequence.wrapping_add(1);
+    // Selecting the active watcher still cancels an older A -> B request.
+    reg.pending_reopen = None;
+    if !watch::enabled() || reg.shutting_down || watch::watcher(scan_id).is_some() {
+        return;
+    }
+    reg.pending_reopen = Some(scan_id.into());
+    resume_reopen(reg);
+}
+
+// Defer loading until the active coordinator releases its slot, including
+// cancellation and failed auto-sync. Never hold the registry during disk I/O.
+pub(super) fn resume_reopen(reg: &mut Registry) {
+    if reg.active.is_some() || reg.shutting_down {
+        return;
+    }
+    let Some(id) = reg.pending_reopen.clone() else {
+        return;
+    };
+    let Some(run) = reg.runs.get(&id).cloned() else {
+        reg.pending_reopen = None;
+        return;
+    };
+    let request = reg.reopen_sequence;
+    if std::thread::Builder::new()
         .name("mac-disk-reopen".into())
         .spawn(move || {
-            if let Some(tree) = load_for(&run) {
-                let reg = registry().lock().unwrap();
-                if REOPEN_REQUEST.load(Ordering::Acquire) == request
-                    && reg.active.is_none()
-                    && reg.runs.contains_key(&tree.meta.scan_id)
-                    && !reg.runs.values().any(|r| {
-                        r.snapshot.lock().is_ok_and(|s| {
-                            s.started_at_ms > tree.meta.captured_at_ms
-                                && s.roots
-                                    == tree
-                                        .meta
-                                        .roots
-                                        .iter()
-                                        .map(|p| string(p))
-                                        .collect::<Vec<_>>()
-                        })
-                    })
-                {
-                    watch::install(&run, &tree, "cached");
-                }
+            let tree = load_for(&run);
+            let mut reg = registry().lock().unwrap();
+            if reg.reopen_sequence != request
+                || reg.pending_reopen.as_ref() != Some(&id)
+                || reg.active.is_some()
+                || reg.shutting_down
+            {
+                return;
             }
-        });
+            reg.pending_reopen = None;
+            let Some(tree) = tree else { return };
+            if !reg.runs.get(&id).is_some_and(|r| Arc::ptr_eq(r, &run))
+                || run.compact.retired.load(Ordering::Acquire)
+            {
+                return;
+            }
+            let superseded = reg.runs.values().any(|r| {
+                r.allow_protected == run.allow_protected
+                    && r.finalized.load(Ordering::Acquire)
+                    && r.snapshot.lock().is_ok_and(|s| {
+                        s.started_at_ms > tree.meta.captured_at_ms
+                            && reusable_snapshot(&s)
+                            && !s.history_save_failed
+                            && s.roots.iter().map(Path::new).eq(tree.meta.roots.iter())
+                    })
+            });
+            if !superseded {
+                watch::install(&run, &tree, "cached");
+            }
+        })
+        .is_err()
+    {
+        reg.pending_reopen = None;
+    }
 }
 fn compatible(tree: &CompactTree, volumes: &[(u64, String)], now: u64) -> Result<(), String> {
     if tree.meta.volume_uuids != volumes || volumes.is_empty() {
@@ -743,7 +851,7 @@ impl From<&str> for RefreshError {
 }
 fn previous_tree(path: &Path, previous: &str) -> Result<Arc<CompactTree>, RefreshError> {
     let resident = registry().lock().unwrap().runs.get(previous).cloned();
-    // Keep the predecessor navigable even after its on-disk tree is replaced.
+    // Navigation and patching share this immutable generation until drain succeeds.
     if let Some(tree) = resident
         .as_ref()
         .and_then(|r| r.compact.tree.lock().ok()?.clone())
@@ -752,15 +860,29 @@ fn previous_tree(path: &Path, previous: &str) -> Result<Arc<CompactTree>, Refres
     }
     let _storage = cache_storage_lock().lock().map_err(RefreshError::Busy)?;
     let tree = match resident {
-        Some(run) => load_for(&run),
-        None => CompactTree::load(&path.with_extension("tree.cubt")).map(Arc::new),
+        Some(run) if !run.compact.retired.load(Ordering::Acquire) => load_for(&run),
+        _ => CompactTree::load(&path.with_extension("tree.cubt")).map(Arc::new),
     };
     tree.ok_or_else(|| "No complete compact tree was retained".into())
 }
 fn refresh(run: &Run, roots: &[PathBuf], key: &str) -> Result<(), RefreshError> {
+    let load = Instant::now();
     let devices = volumes(roots).ok_or("FSEvents volume UUID unavailable")?;
     let path = cache_file(key).ok_or("No disk cache")?;
-    let cache = {
+    let live = registry()
+        .lock()
+        .unwrap()
+        .live_snapshot(roots, run.allow_protected, true);
+    let cache = if let Some(snapshot) = live {
+        Cache {
+            version: CACHE_VERSION,
+            key: key.into(),
+            snapshot,
+            index: DirectoryIndex::new(),
+            index_complete: false,
+            file_details: FileDetails::default(),
+        }
+    } else {
         let _storage = cache_storage_lock().lock().map_err(RefreshError::Busy)?;
         read_reopened_cache_at(&path, key, false)
             .ok_or("No compatible saved scan")?
@@ -805,53 +927,116 @@ fn refresh(run: &Run, roots: &[PathBuf], key: &str) -> Result<(), RefreshError> 
     if !pending_roots.is_empty() {
         return Err("Missing compact root identity".into());
     }
+    run.compact.trace.add("load_ms", load.elapsed());
+    let events = Instant::now();
     let timeout = Duration::from_secs(5);
-    let result = if let Some(w) = watch::watcher(&previous) {
+    let watcher = watch::watcher(&previous);
+    let live = watcher.as_ref().map(|w| w.drain_with_barrier(timeout));
+    let (result, reuse) = fsevents::reconcile(
+        live,
+        || {
+            fsevents::catch_up_since(
+                roots,
+                tree.meta.fsevent_id,
+                barrier_dir().as_deref(),
+                timeout,
+            )
+        },
+        || watcher.as_ref().is_some_and(|w| w.status().needs_full),
+    );
+    if reuse {
         *run.compact.drained.lock().unwrap() = Some(previous.clone());
-        w.drain_with_barrier(timeout)
-    } else {
-        fsevents::catch_up_since(
-            roots,
-            tree.meta.fsevent_id,
-            barrier_dir().as_deref(),
-            timeout,
-        )
-    };
+    }
+    run.compact.trace.add("fsevents_ms", events.elapsed());
     let delta = match result {
+        fsevents::CatchUpResult::LiveStreamDropped => return Err("Historical event loss".into()),
         fsevents::CatchUpResult::FallbackFull { reason } => return Err(RefreshError::Full(reason)),
         fsevents::CatchUpResult::Delta(d) => d,
     };
     if volumes(roots).as_deref() != Some(&devices) || delta.latest_event_id < tree.meta.fsevent_id {
         return Err("FSEvents volume or cursor changed during catch-up".into());
     }
-    apply_delta(run, Arc::unwrap_or_clone(tree), cache, delta)
+    apply_delta(run, tree, cache, delta)
 }
 fn apply_delta(
     run: &Run,
-    mut tree: CompactTree,
+    tree: Arc<CompactTree>,
     cache: Cache,
     delta: fsevents::Delta,
 ) -> Result<(), RefreshError> {
     let previous = cache.snapshot.scan_id.clone();
-    let unchanged = delta.dirty_dirs.is_empty()
+    let trace = &run.compact.trace;
+    let hardlinks = Instant::now();
+    let external = tree.changed_external_links();
+    trace.count("aliases", tree.meta.hardlink_aliases.len());
+    trace.count("external_inodes", tree.external_count());
+    trace.add("hardlink_ms", hardlinks.elapsed());
+    let unchanged = delta.dirty_files.is_empty()
+        && delta.dirty_dirs.is_empty()
         && delta.dirty_subtrees.is_empty()
-        && tree.external_links_unchanged();
-    let mut cache = if unchanged {
-        *run.compact.unchanged_from.lock().unwrap() = Some(previous);
-        cache
+        && external.is_empty();
+    let load = Instant::now();
+    let source = registry().lock().unwrap().runs.get(&previous).cloned();
+    let memory_only = source
+        .as_ref()
+        .is_some_and(|old| old.compact.memory_only.load(Ordering::Acquire));
+    if run.compact.background.is_some() {
+        let last = source
+            .as_ref()
+            .and_then(|old| *old.compact.last_flush.lock().unwrap());
+        *run.compact.last_flush.lock().unwrap() = Some(last.unwrap_or_else(Instant::now));
+    }
+    // Reheader is legal only when the disk payload is the exact predecessor.
+    // Silent publications always need standalone tables, even on an empty delta.
+    let reheader = unchanged && !memory_only && run.compact.background.is_none();
+    let mut cache = cache;
+    if let Some(old) = source {
+        // A pending locator points to the current pathname. Materialize it
+        // before rotation, so the old scan stays navigable after the rename.
+        if !ensure_resident_index(&old) {
+            return Err("Saved directory index changed".into());
+        }
+        if old.compact.details_pending.load(Ordering::Acquire) {
+            let path = cache_file(&cache.key).ok_or("No disk cache")?;
+            let _storage = cache_storage_lock().lock().map_err(RefreshError::Busy)?;
+            let details = cache_codec::read_details(&path, &cache.key, &previous)
+                .ok_or("Saved file details changed")?;
+            *old.file_details.lock().unwrap() = details;
+            old.compact.details_pending.store(false, Ordering::Release);
+        }
+        if unchanged {
+            run.index.lock().unwrap().rows = old.index.lock().unwrap().rows.clone();
+            run.compact.shared_index.store(true, Ordering::Release);
+        } else {
+            cache.index = old.index.lock().unwrap().clone();
+        }
+        cache.index_complete = old.index_complete.load(Ordering::Relaxed);
+        cache.file_details = old.file_details.lock().unwrap().clone();
+    } else if reheader {
+        run.compact.details_pending.store(true, Ordering::Release);
     } else {
         let path = cache_file(&cache.key).ok_or("No disk cache")?;
-        let cache = {
-            let _storage = cache_storage_lock().lock().map_err(RefreshError::Busy)?;
-            read_cache_at(&path, &cache.key, false)
-                .filter(|c| c.snapshot.scan_id == previous)
-                .ok_or("Saved generation changed")?
-        };
-        tree.patch(run, &delta, cache)
-            .ok_or("Directory changes require a full metadata audit")?
-    };
+        let _storage = cache_storage_lock().lock().map_err(RefreshError::Busy)?;
+        cache = read_cache_at(&path, &cache.key, false)
+            .filter(|c| c.snapshot.scan_id == previous)
+            .ok_or("Saved generation changed")?;
+    }
+    // Keep the published Arc navigable even when the new patch, cancellation
+    // check or cache publication fails. Only retire_predecessors can release it.
+    // An unshared cold load can still transfer its allocation directly.
+    let mut tree = Arc::unwrap_or_clone(tree);
+    trace.add("load_ms", load.elapsed());
+    if !unchanged {
+        cache = tree
+            .patch_with_external(run, &delta, cache, external)
+            .ok_or("Directory changes require a full metadata audit")?;
+    }
+    let snapshot_start = Instant::now();
     if run.cancelled.load(Ordering::Relaxed) {
         return Err("Cancelled".into());
+    }
+    if reheader {
+        *run.compact.unchanged_from.lock().unwrap() = Some(previous);
     }
     let s = &mut cache.snapshot;
     if unchanged && s.treemap_entries.is_empty() && !cache.index.is_empty() {
@@ -868,15 +1053,19 @@ fn apply_delta(
     s.history_save_failed = false;
     s.cache_age_ms = 0;
     s.cache_hit = false;
+    tree.meta.body_digest.take();
     tree.meta.scan_id = s.scan_id.clone();
     tree.meta.captured_at_ms = s.updated_at_ms;
     tree.meta.fsevent_id = delta.latest_event_id;
     *run.compact.tree.lock().unwrap() = Some(Arc::new(tree));
-    *run.index.lock().unwrap() = cache.index.into();
+    if !run.compact.shared_index.load(Ordering::Acquire) {
+        *run.index.lock().unwrap() = cache.index.into();
+    }
     run.index_complete
         .store(cache.index_complete, Ordering::Relaxed);
     *run.file_details.lock().unwrap() = cache.file_details;
     *snapshot = cache.snapshot;
+    trace.add("snapshot_ms", snapshot_start.elapsed());
     Ok(())
 }
 
@@ -887,6 +1076,12 @@ pub(super) fn scan(
     key: &str,
     force_full: bool,
 ) {
+    if !force_full {
+        run.compact.trace.start();
+    }
+    let waiting = Instant::now();
+    join_persistence();
+    run.compact.trace.add("load_ms", waiting.elapsed());
     if !force_full {
         match refresh(&run, &roots, key) {
             Ok(()) => return,
@@ -923,6 +1118,10 @@ pub(super) fn scan(
     };
     run.compact.recording.store(true, Ordering::Relaxed);
     let traversed = scan_roots_with_workers(run.clone(), roots, workers);
+    let meta = TreeMeta {
+        dense_dirs: std::mem::take(&mut *run.compact.captured_dense.lock().unwrap()),
+        ..meta
+    };
     run.compact.recording.store(false, Ordering::Relaxed);
     if !traversed {
         return;
@@ -938,6 +1137,7 @@ pub(super) fn scan(
         s.entries.extend(tree.samples());
         s.entries.sort_unstable_by(rank);
         s.treemap_entries = tree.projection(&links, &s);
+        let _ = tree.meta.links.set(Arc::new(links));
         *run.compact.tree.lock().unwrap() = Some(Arc::new(tree));
     } else if good {
         s.fallback_reason = Some("Compact tree did not match measured totals".into());

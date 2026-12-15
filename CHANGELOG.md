@@ -1,5 +1,22 @@
 # Cublet changelog
 
+## 0.7.1 · 2026-12-15
+
+- **File-level FSEvents & self-verifying dense-directory ledger (`CUBD v1`)**: Upgrade native macOS FSEvents tracking to file-level notifications (`kFSEventStreamCreateFlagFileEvents`) with bounded per-directory and global collapse, paired with an optional lazy-seekable `.dense.cubd` companion for flat directories with 1,024+ files (such as Chromium/Electron/WeChat `Cache_Data` folders with 27k–129k files). Single-file cache churn now updates via targeted metadata verification in ~2–5 ms instead of re-enumerating 127k+ cold APFS vnodes (previously 1.4–3.5 s per directory), with automatic fail-closed fallback on hardlinks, subdirectories, case-only APFS renames, exclusions, or integrity mismatches.
+- **Hardware-accelerated `CC_SHA256` & 8-way parallel `CUBT v1` codec**: Switch macOS `CUBT` integrity hashing from pure-software SHA-256 to Apple CommonCrypto hardware SHA-256 and stream LZ4 block compression/decompression in bounded 8-frame parallel batches while preserving exact `CUBT v1` format compatibility, cutting cold-restart load time nearly in half and shrinking background `.tree.cubt` persistence to ~260–280 ms.
+- **Eliminate real-host 0.7.0 incremental regressions (hardlinks, 512 MiB cache budget & background sync)**:
+  - Index hardlink aliases by parent directory and parallelize external-inode `lstat` checks, cutting multi-million-file hardlink reconciliation from ~20 s to ~1–3 ms.
+  - Actively trim stale snapshots before admitting `.tree.cubt` and protect the active `.tree.cubt` generation inside the 512 MiB cache limit so large 2M+ directory trees persist reliably across restarts instead of falling back to full scans.
+  - Keep background auto-sync in memory with a 30 s cadence and 5 min disk-flush throttle (preserving pinned growth baselines while eliminating `retained-snapshot` churn and 90%+ background CPU loops), recover live `UserDropped` gaps from `.fseventsd` history while keeping `KernelDropped` fail-closed, and gracefully drain deferred disk writes on desktop quit and MCP reload/EOF.
+- **Verified real-host M4 Pro benchmarks (Home + `/Applications`, 8.71M files / 2.09M dirs, 484 MiB real cache within 512 MiB limit)**:
+  - **20-run in-session incremental refresh**: 20/20 incremental, `elapsedMs` P50 **86 ms** / P95 **258 ms** (end-to-end wall P50 **145 ms** = **685x**, P95 **319 ms** = **312x** faster than 0.6.6's 99.3 s baseline).
+  - **Cold-restart reopen**: instant cached open in **5.7–6.9 ms**, followed by 3/3 incremental catch-up in **599–963 ms** (`wall` median **805 ms** = **123x** faster than 99.3 s, RSS **717 MiB**).
+  - **Idle background watcher (35 s live host)**: **0.0% CPU**, zero `retained-snapshot` spam, `.tree.cubt` (59.8 MiB) and `.dense.cubd` (9.8 MiB) retained cleanly within the 512 MiB cache limit.
+
+Paired measurements were collected on an Apple M4 Pro (macOS 26.6.2, APFS) with full byte-total, hardlink, and application parity against forced complete rescans; timings vary by disk layout, active writes, and Mac model.
+
+Available for Apple Silicon and Intel Macs running macOS 13 or later (both Desktop App and standalone MCP kernel).
+
 ## 0.7.0 · 2026-12-14
 
 - **Standalone headless MCP kernel (`cublet-cleaner`) with zero desktop dependency**: Port application discovery, uninstall previews, execution, and retry receipts into pure Rust inside `cublet-cleaner`, so all 16 Full MCP tools (and 2 Compact tools) run natively from a single ~6.6 MB signed macOS binary without installing `Cublet.app` or Electron. Install standalone via `brew install undertone0809/tap/cublet-mcp` or the standalone macOS tarball.

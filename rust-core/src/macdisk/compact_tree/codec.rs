@@ -7,7 +7,10 @@
 //! hashes the complete decoded body before returning it. Republish can then
 //! update the inactive fixed-size header slot without rewriting the tree.
 use super::*;
-use sha2::{Digest, Sha256};
+#[cfg(target_os = "macos")]
+mod blocks;
+mod sha;
+pub(super) use sha::Sha256Hasher;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
@@ -23,6 +26,11 @@ const HEADER_SLOTS: u64 = (HEADER_SLOT * 2) as u64;
 const HEADER_CHECKSUM_OFFSET: usize = HEADER_SLOT - 32;
 const HEADER_PREFIX_BYTES: usize = HEADER_CHECKSUM_OFFSET;
 const BODY_CHUNK: usize = 1024 * 1024;
+const BATCH_BLOCKS: usize = 8;
+#[cfg(target_os = "macos")]
+const WRITE_BATCH: usize = BODY_CHUNK * BATCH_BLOCKS;
+#[cfg(not(target_os = "macos"))]
+const WRITE_BATCH: usize = BODY_CHUNK;
 const ROW_BYTES: usize = 72;
 const ALIVE_BIT: u16 = 0x8000;
 const NAME_LENGTH_MASK: u16 = !ALIVE_BIT;
@@ -144,7 +152,7 @@ impl Header {
         bytes[314..322].copy_from_slice(&self.mutable.captured_at_ms.to_le_bytes());
         bytes[322..330].copy_from_slice(&self.mutable.fsevent_id.to_le_bytes());
         bytes[330..362].copy_from_slice(&self.body_digest);
-        let checksum: [u8; 32] = Sha256::digest(&bytes[..HEADER_PREFIX_BYTES]).into();
+        let checksum: [u8; 32] = Sha256Hasher::digest(&bytes[..HEADER_PREFIX_BYTES]);
         bytes[HEADER_CHECKSUM_OFFSET..].copy_from_slice(&checksum);
         Ok(bytes)
     }
@@ -159,7 +167,7 @@ impl Header {
         {
             return None;
         }
-        let checksum: [u8; 32] = Sha256::digest(&bytes[..HEADER_PREFIX_BYTES]).into();
+        let checksum: [u8; 32] = Sha256Hasher::digest(&bytes[..HEADER_PREFIX_BYTES]);
         if bytes[HEADER_CHECKSUM_OFFSET..] != checksum {
             return None;
         }
@@ -267,7 +275,7 @@ fn read_u64(bytes: &[u8], offset: usize) -> Option<u64> {
 }
 
 #[cfg(target_os = "macos")]
-mod lz4 {
+pub(super) mod lz4 {
     use std::ffi::c_void;
 
     const COMPRESSION_LZ4: i32 = 0x100;
@@ -302,6 +310,9 @@ mod lz4 {
     }
 
     pub fn encode(dst: &mut [u8], src: &[u8], scratch: &mut [u8]) -> usize {
+        if scratch.len() < encode_scratch_size() {
+            return 0;
+        }
         unsafe {
             compression_encode_buffer(
                 dst.as_mut_ptr(),
@@ -315,6 +326,9 @@ mod lz4 {
     }
 
     pub fn decode(dst: &mut [u8], src: &[u8], scratch: &mut [u8]) -> usize {
+        if scratch.len() < decode_scratch_size() {
+            return 0;
+        }
         unsafe {
             compression_decode_buffer(
                 dst.as_mut_ptr(),
@@ -446,68 +460,51 @@ fn decode_row(bytes: &[u8; ROW_BYTES]) -> Option<CompactDir> {
 }
 
 struct BodyWriter<'a> {
-    file: &'a mut File,
+    output: &'a mut Vec<u8>,
     buffer: Vec<u8>,
-    digest: Sha256,
+    digest: Sha256Hasher,
     payload_len: u64,
     byte_limit: u64,
     base_len: u64,
     #[cfg(target_os = "macos")]
-    scratch: Vec<u8>,
-    #[cfg(target_os = "macos")]
-    compressed: Vec<u8>,
+    slots: Vec<blocks::Slot>,
 }
 
 impl<'a> BodyWriter<'a> {
-    fn new(file: &'a mut File, byte_limit: u64) -> io::Result<Self> {
+    fn new(output: &'a mut Vec<u8>, byte_limit: u64) -> io::Result<Self> {
         let mut buffer = Vec::new();
         buffer.try_reserve_exact(BODY_CHUNK).map_err(|_| {
             io::Error::new(io::ErrorKind::OutOfMemory, "CUBT chunk allocation failed")
         })?;
-        #[cfg(target_os = "macos")]
-        let (scratch, compressed) = {
-            let scratch_len = lz4::encode_scratch_size();
-            let mut scratch = Vec::new();
-            scratch.try_reserve_exact(scratch_len).map_err(|_| {
-                io::Error::new(io::ErrorKind::OutOfMemory, "LZ4 scratch allocation failed")
-            })?;
-            scratch.resize(scratch_len, 0);
-            let capacity = BODY_CHUNK + BODY_CHUNK / 255 + 32;
-            let mut compressed = Vec::new();
-            compressed.try_reserve_exact(capacity).map_err(|_| {
-                io::Error::new(io::ErrorKind::OutOfMemory, "LZ4 output allocation failed")
-            })?;
-            compressed.resize(capacity, 0);
-            (scratch, compressed)
-        };
         Ok(Self {
-            file,
+            output,
             buffer,
-            digest: Sha256::new(),
+            digest: Sha256Hasher::new(),
             payload_len: 0,
             byte_limit,
             base_len: HEADER_SLOTS,
             #[cfg(target_os = "macos")]
-            scratch,
-            #[cfg(target_os = "macos")]
-            compressed,
+            slots: Vec::new(),
         })
     }
 
     fn write_bytes(&mut self, mut bytes: &[u8]) -> io::Result<()> {
         while !bytes.is_empty() {
-            let available = BODY_CHUNK - self.buffer.len();
+            let available = WRITE_BATCH - self.buffer.len();
             let take = available.min(bytes.len());
+            self.buffer.try_reserve(take).map_err(|_| {
+                io::Error::new(io::ErrorKind::OutOfMemory, "CUBT batch allocation failed")
+            })?;
             self.buffer.extend_from_slice(&bytes[..take]);
             bytes = &bytes[take..];
-            if self.buffer.len() == BODY_CHUNK {
-                self.flush_chunk()?;
+            if self.buffer.len() == WRITE_BATCH {
+                self.flush_batch()?;
             }
         }
         Ok(())
     }
 
-    fn flush_chunk(&mut self) -> io::Result<()> {
+    fn flush_batch(&mut self) -> io::Result<()> {
         if self.buffer.is_empty() {
             return Ok(());
         }
@@ -515,16 +512,9 @@ impl<'a> BodyWriter<'a> {
         self.digest.update(&chunk);
         #[cfg(target_os = "macos")]
         {
-            let compressed_len = lz4::encode(&mut self.compressed, &chunk, &mut self.scratch);
-            if compressed_len > 0 && compressed_len < chunk.len() {
-                let stored_len = u32::try_from(compressed_len)
-                    .map_err(|_| invalid_data("LZ4 block length exceeds u32"))?;
-                let compressed = std::mem::take(&mut self.compressed);
-                self.write_frame(chunk.len(), stored_len, &compressed[..compressed_len])?;
-                self.compressed = compressed;
-            } else {
-                self.write_frame(chunk.len(), RAW_BLOCK_BIT | chunk.len() as u32, &chunk)?;
-            }
+            let mut slots = std::mem::take(&mut self.slots);
+            blocks::encode_batch(&mut slots, &chunk, self)?;
+            self.slots = slots;
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -556,14 +546,20 @@ impl<'a> BodyWriter<'a> {
                 "CUBT cache exceeds its byte limit",
             ));
         }
-        self.file.write_all(bytes)?;
+        self.output.try_reserve(bytes.len()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                "CUBT encoding allocation failed",
+            )
+        })?;
+        self.output.extend_from_slice(bytes);
         self.payload_len += bytes.len() as u64;
         Ok(())
     }
 
     fn finish(mut self) -> io::Result<([u8; 32], u64)> {
-        self.flush_chunk()?;
-        let digest: [u8; 32] = self.digest.finalize().into();
+        self.flush_batch()?;
+        let digest: [u8; 32] = self.digest.finalize();
         Ok((digest, self.payload_len))
     }
 }
@@ -595,7 +591,7 @@ fn write_body(
     Ok(())
 }
 
-fn create_temp(path: &Path) -> io::Result<(PathBuf, File)> {
+pub(super) fn create_temp(path: &Path) -> io::Result<(PathBuf, File)> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -705,7 +701,7 @@ struct BodyReader {
     device_partial: [u8; 8],
     device_partial_len: usize,
     body_offset: u64,
-    digest: Sha256,
+    digest: Sha256Hasher,
 }
 
 impl BodyReader {
@@ -747,7 +743,7 @@ impl BodyReader {
             device_partial: [0; 8],
             device_partial_len: 0,
             body_offset: 0,
-            digest: Sha256::new(),
+            digest: Sha256Hasher::new(),
         })
     }
 
@@ -854,22 +850,54 @@ impl BodyReader {
         {
             return Err(invalid_data("CUBT body sections are truncated"));
         }
-        let digest: [u8; 32] = self.digest.finalize().into();
+        let digest: [u8; 32] = self.digest.finalize();
         if digest != self.header.body_digest {
             return Err(invalid_data("CUBT body SHA-256 mismatch"));
         }
         let mut meta: TreeMeta = serde_json::from_slice(&self.metadata)
             .map_err(|error| invalid_data(&format!("invalid CUBT metadata: {error}")))?;
         self.header.mutable.apply(&mut meta);
-        let tree = CompactTree {
+        let mut tree = CompactTree {
             dirs: self.rows,
             name_arena: self.names,
             devices: self.devices,
             meta,
         };
         validate_loaded_tree(&tree)?;
+        tree.restore_alias_parents()
+            .ok_or_else(|| invalid_data("invalid CUBT alias parent"))?;
         Ok(tree)
     }
+}
+
+// Bound each batch to eight jobs including the caller. The same mechanism
+// validates disjoint directory ranges without copying the directory arena.
+fn parallel_for<T: Send>(
+    items: &mut [T],
+    work: impl Fn(usize, &mut T) -> io::Result<()> + Sync,
+) -> io::Result<()> {
+    debug_assert!(items.len() <= BATCH_BLOCKS);
+    let Some((first, rest)) = items.split_first_mut() else {
+        return Ok(());
+    };
+    if rest.is_empty() {
+        return work(0, first);
+    }
+    std::thread::scope(|scope| {
+        let work = &work;
+        let mut workers = Vec::with_capacity(rest.len());
+        for (i, item) in rest.iter_mut().enumerate() {
+            workers
+                .push(std::thread::Builder::new().spawn_scoped(scope, move || work(i + 1, item))?);
+        }
+        work(0, first)?;
+        for worker in workers {
+            worker
+                .join()
+                .map_err(|_| io::Error::other("CUBT worker failed"))??;
+        }
+        Ok(())
+    })
 }
 
 fn validate_loaded_tree(tree: &CompactTree) -> io::Result<()> {
@@ -903,7 +931,17 @@ fn validate_loaded_tree(tree: &CompactTree) -> io::Result<()> {
     {
         return Err(invalid_data("CUBT hard-link alias escapes its roots"));
     }
-    for (index, row) in tree.dirs.iter().enumerate() {
+    if tree.dirs.len() < 100_000 {
+        return validate_rows(tree, 0, &tree.dirs);
+    }
+    let size = tree.dirs.len().div_ceil(BATCH_BLOCKS);
+    let mut ranges: Vec<_> = tree.dirs.chunks(size).collect();
+    parallel_for(&mut ranges, |i, rows| validate_rows(tree, i * size, rows))
+}
+
+fn validate_rows(tree: &CompactTree, offset: usize, rows: &[CompactDir]) -> io::Result<()> {
+    for (local, row) in rows.iter().enumerate() {
+        let index = offset + local;
         let start = row.name_off as usize;
         let end = start
             .checked_add(row.name_len as usize)
@@ -926,24 +964,9 @@ fn validate_loaded_tree(tree: &CompactTree) -> io::Result<()> {
 fn decode_body(file: &mut File, header: &Header) -> io::Result<CompactTree> {
     file.seek(SeekFrom::Start(HEADER_SLOTS))?;
     let mut body = BodyReader::new(header.clone())?;
-    #[cfg(target_os = "macos")]
-    let mut scratch = {
-        let length = lz4::decode_scratch_size();
-        let mut scratch = Vec::new();
-        scratch.try_reserve_exact(length).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::OutOfMemory,
-                "LZ4 decode scratch allocation failed",
-            )
-        })?;
-        scratch.resize(length, 0);
-        scratch
-    };
-    let mut payload_left = header.payload_len;
-    let mut input = vec![0u8; BODY_CHUNK + 8];
-    #[cfg(target_os = "macos")]
-    let mut decoded = vec![0u8; BODY_CHUNK];
     if header.algorithm == 0 {
+        let mut payload_left = header.payload_len;
+        let mut input = vec![0u8; BODY_CHUNK];
         while payload_left > 0 {
             let count = (payload_left as usize).min(input.len());
             file.read_exact(&mut input[..count])?;
@@ -952,50 +975,7 @@ fn decode_body(file: &mut File, header: &Header) -> io::Result<CompactTree> {
         }
     } else {
         #[cfg(target_os = "macos")]
-        while payload_left > 0 {
-            if payload_left < 8 {
-                return Err(invalid_data("truncated CUBT LZ4 block header"));
-            }
-            file.read_exact(&mut input[..8])?;
-            payload_left -= 8;
-            let raw_len =
-                read_u32(&input, 0).ok_or_else(|| invalid_data("invalid CUBT block"))? as usize;
-            let stored_tag =
-                read_u32(&input, 4).ok_or_else(|| invalid_data("invalid CUBT block"))?;
-            let raw = stored_tag & RAW_BLOCK_BIT != 0;
-            let stored_len = (stored_tag & BLOCK_LENGTH_MASK) as usize;
-            let remaining = header.body_len.saturating_sub(body.body_offset) as usize;
-            let expected = remaining.min(BODY_CHUNK);
-            if raw_len != expected
-                || stored_len == 0
-                || stored_len > raw_len
-                || stored_len > payload_left as usize
-            {
-                return Err(invalid_data("CUBT block lengths are inconsistent"));
-            }
-            let mut stored = Vec::new();
-            stored.try_reserve_exact(stored_len).map_err(|_| {
-                io::Error::new(io::ErrorKind::OutOfMemory, "CUBT block allocation failed")
-            })?;
-            stored.resize(stored_len, 0);
-            file.read_exact(&mut stored)?;
-            payload_left -= stored_len as u64;
-            if raw {
-                if stored_len != raw_len {
-                    return Err(invalid_data("raw CUBT block length mismatch"));
-                }
-                body.consume(&stored)?;
-            } else {
-                if stored_len >= raw_len {
-                    return Err(invalid_data("non-beneficial CUBT compressed block"));
-                }
-                let decoded_len = lz4::decode(&mut decoded[..raw_len], &stored, &mut scratch);
-                if decoded_len != raw_len {
-                    return Err(invalid_data("CUBT LZ4 block is corrupt"));
-                }
-                body.consume(&decoded[..decoded_len])?;
-            }
-        }
+        blocks::decode(file, &mut body)?;
         #[cfg(not(target_os = "macos"))]
         return Err(invalid_data("this platform cannot decode CUBT LZ4 blocks"));
     }
@@ -1028,10 +1008,12 @@ impl CompactTree {
         }
         let (header, _) = read_headers(&mut file)?;
         file_layout(&header, file_len)?;
-        let tree = decode_body(&mut file, &header).ok()?;
+        let mut tree = decode_body(&mut file, &header).ok()?;
         if !still_same_file(path, &file, generation) {
             return None;
         }
+        let _ = tree.meta.body_digest.set(header.body_digest);
+        tree.attach_dense(path);
         remember_verified(
             path,
             VerifiedFile {
@@ -1044,7 +1026,19 @@ impl CompactTree {
         Some(tree)
     }
 
-    pub(in crate::macdisk) fn save(&self, path: &Path, byte_limit: u64) -> io::Result<()> {
+    #[cfg(test)]
+    pub(super) fn save(&self, path: &Path, byte_limit: u64) -> io::Result<()> {
+        self.save_with_admission(path, byte_limit, |_| Ok(()))
+    }
+
+    // Encode once, then reserve space for this exact payload before creating
+    // a temporary sibling. Both the old and new files count until rename.
+    pub(super) fn save_with_admission(
+        &self,
+        path: &Path,
+        byte_limit: u64,
+        admit: impl FnOnce(u64) -> io::Result<()>,
+    ) -> io::Result<()> {
         let (meta_bytes, body_len) = tree_shape(self)?;
         let limit = byte_limit.min(MAX_FILE_BYTES);
         if limit < HEADER_SLOTS {
@@ -1058,46 +1052,41 @@ impl CompactTree {
                 return Err(invalid_input("CUBT destination is not a regular file"));
             }
         }
-        let (temp_path, mut file) = create_temp(path)?;
-        let write_result = (|| {
-            file.write_all(&[0u8; (HEADER_SLOT * 2)])?;
-            let mut writer = BodyWriter::new(&mut file, limit)?;
-            write_body(self, &meta_bytes, &mut writer)?;
-            let (body_digest, payload_len) = writer.finish()?;
-            let header = Header {
-                algorithm: if cfg!(target_os = "macos") { 1 } else { 0 },
-                sequence: 1,
-                body_len,
-                payload_len,
-                meta_len: meta_bytes.len() as u32,
-                directory_count: self.dirs.len() as u32,
-                device_count: self.devices.len() as u32,
-                names_len: self.name_arena.len() as u64,
-                body_digest,
-                mutable: MutableMeta::from_meta(&self.meta),
-            };
-            if !header.validate_lengths() {
-                return Err(invalid_input("CUBT header lengths are invalid"));
-            }
-            let bytes = header.encode()?;
-            file.seek(SeekFrom::Start(0))?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            Ok((header, body_digest))
-        })();
-        let (header, body_digest) = match write_result {
-            Ok(result) => result,
-            Err(error) => {
-                drop(file);
-                let _ = fs::remove_file(&temp_path);
-                return Err(error);
-            }
+        let mut encoded = vec![0u8; HEADER_SLOTS as usize];
+        let mut writer = BodyWriter::new(&mut encoded, limit)?;
+        write_body(self, &meta_bytes, &mut writer)?;
+        let (body_digest, payload_len) = writer.finish()?;
+        let meta_len = meta_bytes.len() as u32;
+        drop(meta_bytes);
+        let header = Header {
+            algorithm: if cfg!(target_os = "macos") { 1 } else { 0 },
+            sequence: 1,
+            body_len,
+            payload_len,
+            meta_len,
+            directory_count: self.dirs.len() as u32,
+            device_count: self.devices.len() as u32,
+            names_len: self.name_arena.len() as u64,
+            body_digest,
+            mutable: MutableMeta::from_meta(&self.meta),
         };
+        if !header.validate_lengths() {
+            return Err(invalid_input("CUBT header lengths are invalid"));
+        }
+        encoded[..HEADER_SLOT].copy_from_slice(&header.encode()?);
+        admit(encoded.len() as u64)?;
+        let (temp_path, mut file) = create_temp(path)?;
+        let written = file.write_all(&encoded).and_then(|()| file.sync_all());
         drop(file);
+        if let Err(error) = written {
+            let _ = fs::remove_file(&temp_path);
+            return Err(error);
+        }
         if let Err(error) = fs::rename(&temp_path, path) {
             let _ = fs::remove_file(&temp_path);
             return Err(error);
         }
+        let _ = self.meta.body_digest.set(body_digest);
         if let Some((_file, generation)) = checked_open(path, false) {
             remember_verified(
                 path,
@@ -1169,6 +1158,7 @@ impl CompactTree {
         if !still_same_file(path, &file, after) {
             return Err(invalid_data("CUBT republish path changed during update"));
         }
+        let _ = meta.body_digest.set(proof.body_digest);
         proof.generation = after;
         proof.selected_sequence = updated.sequence;
         proof.current_meta = next_meta;
@@ -1305,6 +1295,55 @@ mod tests {
     }
 
     #[test]
+    fn parallel_batches_preserve_v1_frame_order_digest_and_validation() {
+        use sha2::{Digest, Sha256};
+
+        let mut tree = fixture();
+        tree.dirs.resize(120_001, tree.dirs[1]);
+        for (i, dir) in tree.dirs.iter_mut().enumerate().skip(1) {
+            dir.parent = (i - 1) as u32;
+            dir.ino = i as u64;
+            dir.alive = true;
+        }
+        // Cross the eight-frame boundary partway through the row section,
+        // then exercise raw fallback with incompressible name-arena padding.
+        let mut value = 7u64;
+        for _ in 0..2 * BODY_CHUNK / 8 {
+            value ^= value << 13;
+            value ^= value >> 7;
+            value ^= value << 17;
+            tree.name_arena.extend_from_slice(&value.to_le_bytes());
+        }
+        let mut reference = Sha256::new();
+        reference.update(serde_json::to_vec(&tree.meta).unwrap());
+        let mut row = [0; ROW_BYTES];
+        for dir in &tree.dirs {
+            encode_row(dir, &mut row);
+            reference.update(row);
+        }
+        reference.update(tree.devices[0].to_le_bytes());
+        reference.update(&tree.name_arena);
+        let expected: [u8; 32] = reference.finalize().into();
+
+        let path = temp_path("parallel");
+        tree.save(&path, 16 * 1024 * 1024).unwrap();
+        assert_eq!(tree.meta.body_digest.get(), Some(&expected));
+        let mut reopened = CompactTree::load(&path).unwrap();
+        assert_eq!(reopened.meta.body_digest.get(), Some(&expected));
+        assert_eq!(reopened.name_arena, tree.name_arena);
+        assert_eq!(reopened.dirs.len(), tree.dirs.len());
+        assert_eq!(reopened.dirs[120_000].ino, 120_000);
+        reopened.dirs[120_000].parent = 120_000;
+        assert!(validate_loaded_tree(&reopened).is_err());
+
+        let mut bytes = fs::read(&path).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::write(&path, bytes).unwrap();
+        assert!(CompactTree::load(&path).is_none());
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
     fn rejects_truncation_corruption_and_unsafe_names() {
         let tree = fixture();
         let path = temp_path("corrupt");
@@ -1322,6 +1361,7 @@ mod tests {
 
         let mut unsafe_alias = fixture();
         unsafe_alias.meta.hardlink_aliases.push(Alias {
+            parent: 0,
             path: PathBuf::from("/tmp/cubt-root/../outside"),
             dev: 1,
             ino: 2,

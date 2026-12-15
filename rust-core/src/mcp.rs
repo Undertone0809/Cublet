@@ -728,13 +728,30 @@ fn serve(args: &[String], cleanup_profile: bool, worker: bool) -> Result<(), Str
         cleanup_executions: HashMap::new(),
         cleanup_goals: HashMap::new(),
     };
-    let mut input = io::stdin().lock();
-    let mut output = io::BufWriter::new(io::stdout().lock());
+    let result = serve_stream(
+        &mut server,
+        worker,
+        io::stdin().lock(),
+        io::BufWriter::new(io::stdout().lock()),
+    );
+    // Broken client pipes must take the same publication path as clean EOF.
+    crate::macdisk::join_disk_persistence();
+    result
+}
+
+fn serve_stream(
+    server: &mut Server,
+    worker: bool,
+    mut input: impl BufRead,
+    mut output: impl Write,
+) -> Result<(), String> {
     while let Some(frame) = read_request(&mut input).map_err(|e| e.to_string())? {
         let response = match frame {
             Ok(request) if worker && request["method"] == WORKER_STATUS => Some(json!({
                 "jsonrpc":"2.0", "id":request["id"],
-                "result":{"busy":server.cleanup.has_background_work() || server.scans.has_background_work()}
+                "result":{"busy":server.cleanup.has_background_work()
+                    || server.scans.has_background_work()
+                    || crate::macdisk::disk_persistence_busy()}
             })),
             Ok(request) => server.handle(request),
             Err(response) => Some(response),

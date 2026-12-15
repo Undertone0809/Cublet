@@ -8,6 +8,7 @@ const { pathToFileURL } = require('node:url');
 require('./app-identity.cjs').configureAppIdentity(app);
 const { createUpdateController, updateFeed } = require('./updates.cjs');
 const { checkpointScans, prepareUpdateShutdown, createMutationTracker } = require('./update-shutdown.cjs');
+const { createCoreShutdown } = require('./core-shutdown.cjs');
 const { connectionDetails } = require('./agent-connection.cjs');
 const { createAgentSkillSync } = require('./skill-sync.cjs');
 
@@ -58,15 +59,21 @@ const RPC_METHODS = new Set([
 let mainWindow;
 let coreProcess;
 const activeScanIds = new Set();
-let stdoutBuffer = '';
 let nextRequestId = 1;
-let quitPending = false;
 let uninstallInFlight;
 let updateShutdownPending = false;
 let updateController;
 let startupSkillSync = Promise.resolve();
 const mutationTracker = createMutationTracker();
 const pending = new Map();
+const checkpoint = () => checkpointScans([...activeScanIds], scanId => invokeCore('cancel_disk_scan', { scanId }));
+const coreShutdown = createCoreShutdown({
+  getCore: () => coreProcess,
+  waitForMutations: () => mutationTracker.settle(),
+  checkpoint,
+  rejectPending,
+  quit: () => app.quit(),
+});
 // Mutations must resolve from the backend: a UI timeout must never imply they stopped.
 const MUTATIONS = /^(execute_|dispose_|remove_|restore_|purge_|quit_|set_disk_cache_limit$|set_cleanup_disposition$)/;
 const PRIVATE_APPLICATION_RPC = new Set(['get_cleanup_disposition', 'set_cleanup_disposition', 'seal_application_item', 'dispose_application_item']);
@@ -110,32 +117,46 @@ function handleCoreLine(line) {
 }
 
 function startCore() {
-  if (coreProcess && !coreProcess.killed) return coreProcess;
+  if (coreShutdown.draining) throw new Error('Rust core is shutting down');
+  if (coreProcess && !coreProcess.killed && !coreProcess.stdin?.writableEnded
+      && !coreProcess.stdin?.destroyed && coreProcess.exitCode == null && coreProcess.signalCode == null) return coreProcess;
+  if (coreShutdown.quitting) throw new Error('Electron application is shutting down');
+  if (coreProcess) {
+    rejectPending(new Error('Rust core pipe closed'));
+    activeScanIds.clear();
+  }
   const executable = corePath();
   if (!fs.existsSync(executable)) {
     throw new Error(`Rust core was not built: ${executable}`);
   }
-  coreProcess = spawn(executable, [], {
+  const child = spawn(executable, [], {
     cwd: path.dirname(executable),
     env: childEnvironment(),
     stdio: ['pipe', 'pipe', 'pipe'],
   });
-  stdoutBuffer = '';
-  coreProcess.stdout.setEncoding('utf8');
-  coreProcess.stdout.on('data', (chunk) => {
+  coreProcess = child;
+  let stdoutBuffer = '';
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', (chunk) => {
+    if (coreProcess !== child) return;
     stdoutBuffer += chunk;
     const lines = stdoutBuffer.split('\n');
     stdoutBuffer = lines.pop() || '';
     for (const line of lines) if (line.trim()) handleCoreLine(line);
   });
-  coreProcess.stderr.setEncoding('utf8');
-  coreProcess.stderr.on('data', (chunk) => console.error('[codex-core]', chunk.trimEnd()));
-  coreProcess.on('error', (error) => {
+  child.stderr.setEncoding('utf8');
+  child.stderr.on('data', (chunk) => console.error('[codex-core]', chunk.trimEnd()));
+  child.stdin?.on('error', error => {
+    if (coreProcess === child) rejectPending(error);
+  });
+  child.on('error', (error) => {
+    if (coreProcess !== child) return;
     rejectPending(error);
     coreProcess = undefined;
     activeScanIds.clear();
   });
-  coreProcess.on('exit', (code, signal) => {
+  child.on('exit', (code, signal) => {
+    if (coreProcess !== child) return;
     const error = new Error(`Rust core exited (${code ?? 'unknown'}${signal ? `, ${signal}` : ''})`);
     rejectPending(error);
     coreProcess = undefined;
@@ -238,6 +259,7 @@ function createWindow() {
 
 ipcMain.handle('updates:command', (event, command) => {
   rendererBoundary.requireSender(event, mainWindow?.webContents);
+  if (coreShutdown.quitting) throw new Error('Electron application is shutting down');
   if (!updateController || !['state', 'check', 'download', 'install'].includes(command)) throw new Error('Invalid update command');
   if (command === 'state') return updateController.snapshot();
   return updateController[command]();
@@ -245,6 +267,7 @@ ipcMain.handle('updates:command', (event, command) => {
 
 function handleCoreRequest(event, request) {
   rendererBoundary.requireSender(event, mainWindow?.webContents);
+  if (coreShutdown.quitting) throw new Error('Electron application is shutting down');
   if (!request || typeof request.method !== 'string' || !(RPC_METHODS.has(request.method) || ['get_agent_connection', 'copy_agent_connection_prompt', 'get_agent_skill_status', 'reveal_path', 'get_trash_path', 'get_path_details', 'preview_trash_entry', 'trash_entry', 'get_disk_permissions', 'open_disk_privacy_settings', 'open_community_link', 'get_app_icon', 'set_window_appearance', 'search_applications', 'preview_app_uninstall', 'execute_app_uninstall', 'get_cleanup_disposition', 'set_cleanup_disposition'].includes(request.method))) {
     throw new Error('Unsupported or malformed Rust core request');
   }
@@ -326,13 +349,17 @@ ipcMain.handle('core:invoke', (event, request) => {
 });
 
 app.whenReady().then(() => {
+  if (coreShutdown.quitting) return;
   const enabled = app.isPackaged && require('../package.json').cubletOfficialRelease === true
     && process.platform === 'darwin' && ['arm64', 'x64'].includes(process.arch);
   const updater = enabled ? new (require(app.isPackaged ? '../electron-runtime/updater.cjs' : 'electron-updater').MacUpdater)({ provider: 'generic', url: updateFeed(process.arch) }) : null;
   updateController = createUpdateController({
     updater, nativeUpdater: require('electron').autoUpdater, version: app.getVersion(), enabled,
     onChange: state => {
-      if (state.status === 'error') { updateShutdownPending = false; quitPending = false; }
+      if (state.status === 'error') {
+        updateShutdownPending = false;
+        coreShutdown.resumeAfterUpdateError();
+      }
       if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('updates:state', state);
     },
     prepareInstall: async ({ isCurrent }) => {
@@ -340,9 +367,10 @@ app.whenReady().then(() => {
       await prepareUpdateShutdown({
         waitForUninstall: () => mutationTracker.settle(),
         isCurrent,
-        checkpoint: () => checkpointScans([...activeScanIds], scanId => invokeCore('cancel_disk_scan', { scanId })),
+        checkpoint,
       });
-      if (isCurrent()) quitPending = true;
+      // Native installation can close windows before before-quit fires.
+      if (isCurrent()) await coreShutdown.close();
     },
   });
   startCore();
@@ -350,27 +378,13 @@ app.whenReady().then(() => {
   startupSkillSync = mutationTracker.track(Promise.resolve().then(() => agentSkillSync.sync()).catch(err => console.error('[skill-sync]', err)));
   // One delayed check per process launch; never download or install automatically.
   if (enabled) { const timer = setTimeout(() => void updateController.check(), 10_000); timer.unref(); }
-  app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
+  app.on('activate', () => {
+    if (!coreShutdown.quitting && !coreShutdown.draining && BrowserWindow.getAllWindows().length === 0) createWindow();
+  });
 });
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit();
 });
 
-app.on('before-quit', (event) => {
-  if (uninstallInFlight) {
-    event.preventDefault();
-    void uninstallInFlight.then(() => app.quit(), () => app.quit());
-    return;
-  }
-  // Let Rust atomically save its small checkpoint before ending a long scan.
-  // A timeout keeps shutdown bounded if the native process stops responding.
-  if (!quitPending && activeScanIds.size && coreProcess && !coreProcess.killed) {
-    event.preventDefault();
-    quitPending = true;
-    void checkpointScans([...activeScanIds], scanId => invokeCore('cancel_disk_scan', { scanId })).finally(() => app.quit());
-    return;
-  }
-  rejectPending(new Error('Electron application is shutting down'));
-  if (coreProcess && !coreProcess.killed) coreProcess.kill();
-});
+app.on('before-quit', coreShutdown.beforeQuit);

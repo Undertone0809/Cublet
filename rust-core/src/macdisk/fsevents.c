@@ -115,7 +115,8 @@ void *cublet_fsevents_stream_create(const char *const *paths, size_t path_count,
   stream_context.info = handle;
   FSEventStreamCreateFlags create_flags =
       kFSEventStreamCreateFlagNoDefer |
-      kFSEventStreamCreateFlagWatchRoot;
+      kFSEventStreamCreateFlagWatchRoot |
+      kFSEventStreamCreateFlagFileEvents;
 #if defined(__MAC_10_15) && __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_10_15
   // FullHistory is an enum constant, not a preprocessor macro. Replay the
   // entire chunk containing a saved cursor, including older invalidations.

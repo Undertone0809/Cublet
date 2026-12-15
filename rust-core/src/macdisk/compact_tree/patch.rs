@@ -1,19 +1,12 @@
 //! Patch a private generation. No partial counters or directory deletions are
 //! published if a descriptor check fails or an event cannot be reconciled.
 use super::*;
+mod scan;
 
 impl CompactTree {
-    fn prune(&mut self, links: &Links, id: u32) {
-        let mut stack = vec![id];
-        while let Some(id) = stack.pop() {
-            self.dirs[id as usize].alive = false;
-            stack.extend(links.children(id));
-        }
-    }
-
     // Resolve events against the old snapshot first. A removal or an event
     // below a newly created path dirties the nearest surviving parent.
-    fn resolve(&self, links: &Links, requested: &Path) -> Option<PathBuf> {
+    pub(super) fn resolve(&self, links: &Links, requested: &Path) -> Option<PathBuf> {
         let mut path = requested;
         while links.find(self, path).is_none() {
             path = path.parent()?;
@@ -39,57 +32,84 @@ impl CompactTree {
             if !matches {
                 return (d.parent != ROOT).then(|| current.parent().unwrap().to_owned());
             }
+            // On case-insensitive APFS the old path can still open the same
+            // inode after a rename. Enumerate its parent for the new spelling,
+            // even when only a descendant under the old spelling was reported.
+            #[cfg(target_os = "macos")]
+            if d.parent != ROOT && !dense::matches_leaf_name(&current, self.name(id))? {
+                return current.parent().map(Path::to_owned);
+            }
         }
         Some(current)
     }
 
-    fn reconcile_aliases(&mut self, links: &Links, aliases: Vec<Alias>) -> Option<()> {
-        // A new name can be the only event for a previously complete group.
-        // Revalidate surviving names before rollup selects the first owner,
-        // even when none of their parents appeared in the event batch.
-        let mut observed = HashMap::new();
-        for a in &aliases {
-            let measurement = (a.alloc, a.logical, a.links, a.symlink);
-            if observed
-                .insert((a.dev, a.ino), measurement)
-                .is_some_and(|prior| prior != measurement)
-            {
-                return None;
-            }
+    // On a case-insensitive volume an unrecognized spelling can refer to
+    // an existing child. Rebuild just that child when merging its parent:
+    // a direct parent scan would otherwise skip an unchanged inode, or race
+    // a second job for the old spelling of a renamed directory.
+    fn alternate_child(
+        &self,
+        run: &Run,
+        links: &Links,
+        resolved: &Path,
+        requested: &Path,
+    ) -> Option<u32> {
+        let name = requested.strip_prefix(resolved).ok()?.iter().next()?;
+        let child = resolved.join(name);
+        let parent = links.find(self, resolved)?;
+        if scope_excluded(run, &child) || excluded(&child) || internal_cache_path(&child) {
+            return None;
         }
-        let mut retained = std::mem::take(&mut self.meta.hardlink_aliases);
-        for a in &mut retained {
-            let Some(&measurement) = observed.get(&(a.dev, a.ino)) else {
-                continue;
-            };
-            let parent = a.path.parent()?;
-            if self.resolve(links, parent)? != parent {
-                return None;
-            }
-            let m = InventoryMeta::read_with_budget(&a.path, None).ok()?;
-            if m.dataless
-                || m.directory
-                || (m.device, m.inode) != (a.dev, a.ino)
-                || (m.allocated, m.logical, m.links, m.symlink) != measurement
-            {
-                return None;
-            }
-            (a.alloc, a.logical, a.links, a.symlink) = measurement;
+        let m = InventoryMeta::read_with_budget(&child, None).ok()?;
+        if !m.directory || m.symlink || m.dataless {
+            return None;
         }
-        self.meta.hardlink_aliases = retained;
-        self.meta.hardlink_aliases.extend(aliases);
-        Some(())
+        links.children(parent).find(|&id| {
+            let d = self.dirs[id as usize];
+            d.ino == m.inode
+                && self.devices[d.dev_idx as usize] == m.device
+                && self.name(id) != name
+        })
     }
 
+    #[cfg(test)]
     pub(super) fn patch(
         &mut self,
         run: &Run,
         delta: &fsevents::Delta,
-        mut cache: Cache,
+        cache: Cache,
     ) -> Option<Cache> {
-        let links = Links::new(self);
+        self.patch_with_external(run, delta, cache, self.changed_external_links())
+    }
+
+    pub(super) fn patch_with_external(
+        &mut self,
+        run: &Run,
+        delta: &fsevents::Delta,
+        mut cache: Cache,
+        external: Vec<u32>,
+    ) -> Option<Cache> {
+        self.meta.body_digest.take();
+        let loading = Instant::now();
+        // This adjacency belongs to the immutable tree generation, so its
+        // lifetime follows the tree when a resident predecessor is consumed.
+        let links = self
+            .meta
+            .links
+            .take()
+            .unwrap_or_else(|| Arc::new(Links::new(self)));
         let mut dirty = BTreeSet::new();
         let mut recursive = BTreeSet::new();
+        let mut replace = HashSet::new();
+        let mut check_spelling =
+            |resolved: &Path, requested: &Path, recursive: &mut BTreeSet<PathBuf>| {
+                if resolved != requested {
+                    if let Some(id) = self.alternate_child(run, &links, resolved, requested) {
+                        replace.insert(id);
+                        recursive.insert(resolved.join(self.name(id)));
+                    }
+                }
+            };
         for (paths, subtree) in [(&delta.dirty_dirs, false), (&delta.dirty_subtrees, true)] {
             for path in paths {
                 if !self.meta.roots.iter().any(|r| path.starts_with(r))
@@ -105,72 +125,90 @@ impl CompactTree {
                 let resolved = self.resolve(&links, path)?;
                 if subtree {
                     recursive.insert(resolved.clone());
+                } else {
+                    check_spelling(&resolved, path, &mut recursive);
                 }
                 dirty.insert(resolved);
             }
         }
-        // Groups with every name inside the watch scope can only change
-        // through an event in the group. A link outside the scope may also
-        // change the inode, so check those groups even without an event.
-        let original = dirty.clone();
-        for group in self
-            .meta
-            .hardlink_aliases
-            .chunk_by(|a, b| (a.dev, a.ino) == (b.dev, b.ino))
-        {
-            if group.len() as u64 == group[0].links
-                && !group
-                    .iter()
-                    .any(|a| a.path.ancestors().skip(1).any(|p| original.contains(p)))
+        let budget =
+            ScanBudget::acquire(self.meta.roots.len(), scan_workers(), &run.cancelled).ok()??;
+        let mut changed = HashSet::new();
+        let mut dense_paths = Vec::new();
+        for (parent, names) in &delta.dirty_files {
+            if !self.meta.roots.iter().any(|root| parent.starts_with(root))
+                || parent
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
             {
+                return None;
+            }
+            if internal_cache_path(parent) {
                 continue;
             }
-            for a in group {
-                let parent = a.path.parent()?;
-                if dirty.contains(parent) {
-                    continue;
-                }
-                let resolved = self.resolve(&links, parent)?;
-                if resolved != parent
-                    || !InventoryMeta::read_with_budget(&a.path, None).is_ok_and(|m| {
-                        (m.device, m.inode, m.allocated, m.logical, m.links)
-                            == (a.dev, a.ino, a.alloc, a.logical, a.links)
-                            && !m.dataless
-                    })
-                {
-                    dirty.insert(resolved);
-                }
+            let resolved = self.resolve(&links, parent)?;
+            if resolved != *parent {
+                check_spelling(&resolved, parent, &mut recursive);
+                dirty.insert(resolved);
+            } else {
+                dense_paths.push((parent, names));
             }
         }
-        if dirty.is_empty() {
+        run.compact.trace.add("load_ms", loading.elapsed());
+        let dense_start = Instant::now();
+        let (mut dense_dirs, mut dense_files) = (0, 0);
+        for (parent, names) in dense_paths {
+            if dirty.contains(parent) || parent.ancestors().any(|p| recursive.contains(p)) {
+                continue;
+            }
+            if self
+                .patch_dense(run, &links, parent, names, &mut cache.file_details, &budget)
+                .is_some()
+            {
+                dense_dirs += 1;
+                dense_files += names.len();
+                changed.extend(parent.ancestors().map(Path::to_owned));
+            } else {
+                dirty.insert(parent.clone());
+            }
+        }
+        run.compact.trace.add("scan_ms", dense_start.elapsed());
+        run.compact.trace.count("dense_dirs", dense_dirs);
+        run.compact.trace.count("dense_files", dense_files);
+        let hardlink_start = Instant::now();
+        self.expand_hardlink_changes(&links, &mut dirty, &recursive, external)?;
+        run.compact
+            .trace
+            .add("hardlink_ms", hardlink_start.elapsed());
+        run.compact
+            .trace
+            .count("dirty_dirs", dirty.len() + dense_dirs);
+        let scan_start = Instant::now();
+        if dirty.is_empty() && changed.is_empty() {
+            let _ = self.meta.links.set(links);
             return Some(cache);
         }
         let mut pending = VecDeque::new();
         for path in &dirty {
             if !path.ancestors().skip(1).any(|p| recursive.contains(p)) {
-                pending.push_back((
-                    links.find(self, path)?,
-                    path.clone(),
-                    recursive.contains(path),
-                ));
+                let id = links.find(self, path)?;
+                if replace.contains(&id) {
+                    continue;
+                }
+                pending.push_back((id, path.clone(), recursive.contains(path)));
             }
         }
         let initial = self.dirs.len();
-        let previous_links: HashSet<_> = self
-            .meta
-            .hardlink_aliases
-            .iter()
-            .map(|a| (a.dev, a.ino))
-            .collect();
         let mut removed = HashSet::<PathBuf>::new();
+        let mut removed_aliases = false;
         let mut refreshed = HashSet::new();
-        let mut changed = HashSet::new();
+        let mut refreshed_ids = HashSet::new();
         let mut added = vec![];
         let mut sought = HashSet::new();
         let mut samples = vec![];
         let mut aliases = vec![];
         let mut issues = vec![];
-        let root_details = std::mem::take(&mut cache.file_details);
+        let root_details = &cache.file_details;
         let scratch = run_from_reopened_cache(
             Cache {
                 index: HashMap::new(),
@@ -185,175 +223,129 @@ impl CompactTree {
         );
         scratch.compact.recording.store(true, Ordering::Relaxed);
         scratch.file_details_full.store(false, Ordering::Relaxed);
-        let mut worker = ScanWorker::new(&scratch);
-        let seen = Mutex::new(HardlinkOwners::new());
-        while let Some((id, path, subtree)) = pending.pop_front() {
-            if run.cancelled.load(Ordering::Relaxed) {
-                return None;
-            }
-            if !self.dirs[id as usize].alive || !refreshed.insert(path.clone()) {
-                continue;
-            }
-            let root = self.meta.roots.iter().find(|r| path.starts_with(r))?;
-            if path.strip_prefix(root).ok()?.components().count() > MAX_DIRECTORY_HANDLES
-                || scope_excluded(run, &path)
-                || excluded(&path)
-                || internal_cache_path(&path)
-            {
-                return None;
-            }
-            let old = self.dirs[id as usize];
-            let meta = InventoryMeta::read_with_budget(&path, None).ok()?;
-            if !meta.directory
-                || meta.dataless
-                || meta.symlink
-                || old.ino != meta.inode
-                || self.devices[old.dev_idx as usize] != meta.device
-            {
-                return None;
-            }
-            let mut frame =
-                DirectoryFrame::open_verified(&path, run.allow_protected, &meta, None).ok()?;
-            let mut progress = worker.progress(root);
-            let rules = ChildRules::new(&path, run.allow_protected, worker.home.as_deref());
-            frame.compact_id = worker.shard.as_mut()?.begin(&path, &meta, None);
-            let mut existing = HashMap::new();
-            if (id as usize) < initial {
-                for child in links.children(id) {
-                    existing.insert(self.name(child).to_owned(), child);
-                }
-            }
-            while let Some(step) = read_child(
-                &scratch,
-                &mut worker,
-                &mut progress,
-                &mut frame,
-                &rules,
-                &seen,
-                meta.device,
-                false,
-            ) {
-                if run.cancelled.load(Ordering::Relaxed)
-                    || scratch.measurement_gap.load(Ordering::Relaxed)
-                {
+        while !pending.is_empty() {
+            // Bound outstanding layer buffers even for a wide recursive event.
+            let jobs: Vec<_> = pending
+                .drain(..pending.len().min(budget.workers() * 16))
+                .filter(|(id, path, _)| {
+                    self.dirs[*id as usize].alive
+                        && refreshed.insert(path.clone())
+                        && refreshed_ids.insert(*id)
+                })
+                .collect();
+            let layers = self.scan_batch(run, &scratch, &budget, &jobs)?;
+            for ((id, path, subtree), layer) in jobs.into_iter().zip(layers) {
+                if !self.dirs[id as usize].alive || run.cancelled.load(Ordering::Relaxed) {
                     return None;
                 }
-                if let ChildStep::Directory(child, m) = step {
+                let mut existing = HashMap::new();
+                if (id as usize) < initial {
+                    for child in links.children(id) {
+                        existing.insert(self.name(child).to_owned(), child);
+                    }
+                }
+                for (child, m) in layer.children {
                     if let Some(old_id) = existing.remove(child.file_name()?) {
                         let prior = self.dirs[old_id as usize];
                         if !subtree
+                            && !replace.contains(&old_id)
                             && prior.ino == m.inode
                             && self.devices[prior.dev_idx as usize] == m.device
                         {
                             continue;
                         }
-                        self.prune(&links, old_id);
+                        removed_aliases |= self.prune(&links, old_id, subtree, &mut pending)?;
                         removed.insert(child.clone());
                     }
                     let new_id = self.add_dir(&child, &m, id)?;
                     added.push((new_id, child.clone()));
                     pending.push_back((new_id, child, true));
                 }
-            }
-            for (name, child) in existing {
-                self.prune(&links, child);
-                removed.insert(path.join(name));
-            }
-            flush_file_details(&scratch, &mut progress);
-            let shard = worker.shard.as_mut()?;
-            // A new link may be the only name in the event batch. Find a
-            // former singleton from retained history, then remeasure its
-            // parent through exactly the same descriptor/policy path.
-            for alias in shard.tree.meta.hardlink_aliases.drain(..) {
-                let key = (alias.dev, alias.ino);
-                if !previous_links.contains(&key) && sought.insert(key) && alias.links > 1 {
-                    for (name, &(alloc, logical)) in &root_details.rows {
-                        if (alloc, logical) != (alias.alloc, alias.logical) {
-                            continue;
-                        }
-                        let candidate = Path::new(name);
-                        let parent = candidate.parent()?;
-                        if refreshed.contains(parent)
-                            || removed.iter().any(|p| parent.starts_with(p))
-                        {
-                            continue;
-                        }
-                        let Some(parent_id) = links.find(self, parent) else {
-                            continue;
-                        };
-                        if scope_excluded(run, candidate)
-                            || excluded(candidate)
-                            || self.resolve(&links, parent)?.as_path() != parent
-                        {
-                            continue;
-                        }
-                        if InventoryMeta::read_with_budget(candidate, None)
-                            .is_ok_and(|m| (m.device, m.inode) == key)
-                        {
-                            pending.push_back((parent_id, parent.to_owned(), false));
-                            break;
+                for (name, child) in existing {
+                    removed_aliases |= self.prune(&links, child, subtree, &mut pending)?;
+                    removed.insert(path.join(name));
+                }
+                samples.extend(layer.samples);
+                // A new link may be the only name in the event batch. Find a
+                // former singleton from retained history, then remeasure its
+                // parent through exactly the same descriptor/policy path.
+                for mut alias in layer.aliases {
+                    alias.parent = id;
+                    let key = (alias.dev, alias.ino);
+                    if !self.has_alias(key) && sought.insert(key) && alias.links > 1 {
+                        for (name, &(alloc, logical)) in &root_details.rows {
+                            if (alloc, logical) != (alias.alloc, alias.logical) {
+                                continue;
+                            }
+                            let candidate = Path::new(name);
+                            let parent = candidate.parent()?;
+                            if refreshed.contains(parent)
+                                || removed.iter().any(|p| parent.starts_with(p))
+                            {
+                                continue;
+                            }
+                            let Some(parent_id) = links.find(self, parent) else {
+                                continue;
+                            };
+                            if scope_excluded(run, candidate)
+                                || excluded(candidate)
+                                || self.resolve(&links, parent)?.as_path() != parent
+                            {
+                                continue;
+                            }
+                            if InventoryMeta::read_with_budget(candidate, None)
+                                .is_ok_and(|m| (m.device, m.inode) == key)
+                            {
+                                pending.push_back((parent_id, parent.to_owned(), false));
+                                break;
+                            }
                         }
                     }
+                    aliases.push(alias);
                 }
-                aliases.push(alias);
+                let direct = layer.direct;
+                // Invalidate every rescanned row, including ineligible or
+                // evicted captures. Only the admitted replacements survive.
+                let old = self.dirs[id as usize];
+                self.meta
+                    .dense_dirs
+                    .remove((self.devices[old.dev_idx as usize], old.ino));
+                let d = &mut self.dirs[id as usize];
+                d.direct_alloc = direct.direct_alloc;
+                d.direct_logical = direct.direct_logical;
+                d.direct_files = direct.direct_files;
+                d.own_alloc = direct.own_alloc;
+                for ancestor in path.ancestors() {
+                    if !changed.insert(ancestor.to_owned()) {
+                        break;
+                    }
+                }
             }
-            let direct = shard.tree.dirs[frame.compact_id? as usize];
-            let d = &mut self.dirs[id as usize];
-            d.direct_alloc = direct.direct_alloc;
-            d.direct_logical = direct.direct_logical;
-            d.direct_files = direct.direct_files;
-            d.own_alloc = direct.own_alloc;
-            for ancestor in path.ancestors() {
-                if !changed.insert(ancestor.to_owned()) {
-                    break;
-                }
+            let captures = std::mem::take(&mut *scratch.compact.captured_dense.lock().ok()?);
+            self.meta.dense_dirs.merge_captures(captures);
+            if samples.len() > SAMPLE_RESERVE {
+                samples.sort_unstable_by(rank);
+                samples.truncate(SAMPLE_RESERVE);
             }
         }
-        let mut shard = worker.shard.take()?;
-        samples.append(&mut shard.tree.meta.top_large_files);
-
+        drop(budget);
         issues.append(&mut *scratch.compact.issues.lock().ok()?);
+        issues.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        run.compact.trace.add("scan_ms", scan_start.elapsed());
+        let hardlink_start = Instant::now();
         let invalid = |p: &Path| {
             p.parent().is_some_and(|v| refreshed.contains(v))
-                || p.ancestors().any(|v| removed.contains(v))
+                || (!removed.is_empty() && p.ancestors().any(|v| removed.contains(v)))
         };
         self.meta
             .exclusions
             .retain(|i| !invalid(Path::new(&i.path)));
         self.meta.exclusions.extend(issues);
-        // An owner rename can change another directory's charge even if
-        // its inode, link count and byte totals are all unchanged on disk.
-        let affected: HashSet<_> = self
-            .meta
-            .hardlink_aliases
-            .iter()
-            .filter(|a| invalid(&a.path))
-            .chain(&aliases)
-            .map(|a| (a.dev, a.ino))
-            .collect();
-        self.meta.hardlink_aliases.retain(|a| !invalid(&a.path));
-        self.reconcile_aliases(&links, aliases)?;
-        // An unknown multi-link inode could still be charged as a singleton
-        // in an untouched directory. Never publish an unproven double charge.
-        let mut groups = HashMap::<_, u64>::new();
-        for a in &self.meta.hardlink_aliases {
-            *groups.entry((a.dev, a.ino)).or_default() += 1;
-            if affected.contains(&(a.dev, a.ino)) {
-                for parent in a.path.ancestors().skip(1) {
-                    if !changed.insert(parent.to_owned()) {
-                        break;
-                    }
-                }
-            }
-        }
-        for a in &self.meta.hardlink_aliases {
-            let key = (a.dev, a.ino);
-            if !previous_links.contains(&key) && groups[&key] != a.links {
-                // A previously unseen alias may be outside the scope, or
-                // an omitted singleton may still own these bytes.
-                return None;
-            }
-        }
+        let affected = self.reconcile_aliases(&links, aliases, &refreshed_ids, removed_aliases)?;
+        run.compact
+            .trace
+            .add("hardlink_ms", hardlink_start.elapsed());
+        let snapshot_start = Instant::now();
         self.meta
             .top_large_files
             .retain(|r| !invalid(Path::new(&r.path)));
@@ -370,12 +362,19 @@ impl CompactTree {
                 self.meta.sample_limit = Some(limit.clone());
             }
         }
-        for (name, (bytes, logical)) in root_details
-            .rows
-            .into_iter()
-            .filter(|(p, _)| !invalid(Path::new(p)))
-            .chain(scratch.file_details.lock().ok()?.rows.drain())
+        // A dense-only edit leaves all other rows in place. Re-admit them
+        // only when a smaller policy no longer fits the inherited history.
+        let (max_rows, max_bytes) = FileDetails::limits(run.file_detail_limit_mib);
+        if !refreshed.is_empty()
+            || !removed.is_empty()
+            || cache.file_details.rows.len() > max_rows
+            || cache.file_details.bytes > max_bytes
         {
+            cache
+                .file_details
+                .retain_unchanged(run.file_detail_limit_mib, invalid);
+        }
+        for (name, (bytes, logical)) in scratch.file_details.lock().ok()?.rows.drain() {
             if !cache.file_details.retain(
                 Path::new(&name),
                 bytes,
@@ -385,79 +384,121 @@ impl CompactTree {
                 break;
             }
         }
-        let links = Links::new(self);
-        self.rollup(&links, Some(&mut cache.file_details))?;
-        cache
-            .index
-            .retain(|name, _| !Path::new(name).ancestors().any(|p| removed.contains(p)));
+        run.compact
+            .trace
+            .add("snapshot_ms", snapshot_start.elapsed());
+        let rollup_start = Instant::now();
+        let links = if added.is_empty() && removed.is_empty() {
+            links
+        } else {
+            Arc::new(Links::new(self))
+        };
+        self.update_alias_details(affected, &mut changed, &mut cache.file_details);
+        self.rollup()?;
+        run.compact.trace.add("rollup_ms", rollup_start.elapsed());
+        let snapshot_start = Instant::now();
+        if !removed.is_empty() {
+            cache
+                .index
+                .retain(|name, _| !Path::new(name).ancestors().any(|p| removed.contains(p)));
+        }
         for path in &changed {
             if let Some(row) = path.to_str().and_then(|s| cache.index.get_mut(s)) {
                 *row = self.row(links.find(self, path)?, path);
             }
         }
-        let mut budget = IndexBudget::default();
         let home = home().ok();
-        for p in cache.index.keys().map(Path::new) {
-            let root = self.meta.roots.iter().find(|r| p.starts_with(r))?;
-            budget.retain(p, root, Some(root) == home.as_ref());
-        }
         let s = &mut cache.snapshot;
-        s.entries.retain(|r| {
-            r.kind != "file" && !Path::new(&r.path).ancestors().any(|p| removed.contains(p))
-        });
+        if !removed.is_empty() {
+            s.entries
+                .retain(|r| !Path::new(&r.path).ancestors().any(|p| removed.contains(p)));
+        }
+        // File samples are reselected from the reserve even without removals.
+        s.entries.retain(|r| r.kind != "file");
         for row in &mut s.entries {
             let p = Path::new(&row.path);
             if changed.contains(p) {
                 *row = self.row(links.find(self, p)?, p);
             }
         }
-        let mut refresh_apps = dirty.iter().any(|p| {
-            installed_application(
-                p,
-                home.as_deref().map(|p| p.join("Applications")).as_deref(),
-            ) || p == Path::new("/Applications")
-                || home.as_ref().is_some_and(|h| {
-                    p == &h.join("Applications")
-                        || p.starts_with(h.join("Library/Application Support"))
-                        || p.starts_with(h.join("Library/Containers"))
-                })
+        let user_apps = home.as_ref().map(|p| p.join("Applications"));
+        let installed = |p: &Path| installed_application(p, user_apps.as_deref());
+        let mut bundle_changed = dirty.iter().any(|p| {
+            p == Path::new("/Applications")
+                || Some(p) == user_apps.as_ref()
+                || (installed(p) && p.ancestors().any(primary_application))
         });
-        s.applications
-            .retain(|a| !Path::new(&a.path).ancestors().any(|p| removed.contains(p)));
+        let support_dirs = home.as_ref().map(|p| {
+            [
+                p.join("Library/Application Support"),
+                p.join("Library/Containers"),
+            ]
+        });
+        let support_changed = support_dirs
+            .as_ref()
+            .is_some_and(|groups| groups.iter().any(|p| changed.contains(p)));
+        let mut associations_changed = support_dirs.as_ref().is_some_and(|groups| {
+            groups.iter().any(|group| {
+                removed
+                    .iter()
+                    .any(|path| group.starts_with(path) || path.parent() == Some(group))
+                    || added.iter().any(|(_, path)| path.parent() == Some(group))
+            })
+        });
+        if !removed.is_empty() {
+            s.applications.retain(|a| {
+                let p = Path::new(&a.path);
+                if p.ancestors().any(|p| removed.contains(p)) {
+                    bundle_changed |= installed(p);
+                    associations_changed = true;
+                    return false;
+                }
+                true
+            });
+        }
         for app in &mut s.applications {
             let p = Path::new(&app.path);
             if changed.contains(p) {
                 app.bundle_bytes = self.dirs[links.find(self, p)? as usize].rollup_alloc;
-                refresh_apps = true;
+                bundle_changed |= installed(p);
+                associations_changed = true;
             }
         }
-        let mut bytes: usize = s.entries.iter().map(entry_bytes).sum();
         let mut limited = s.issues.iter().any(|i| i.kind == "summary-limit");
-        for (id, path) in added {
-            let root = self.meta.roots.iter().find(|r| path.starts_with(r))?;
-            let is_home = Some(root) == home.as_ref();
-            let retain = budget.retain(&path, root, is_home);
-            if !retain {
-                cache.index_complete = false;
+        if !added.is_empty() {
+            let mut bytes: usize = s.entries.iter().map(entry_bytes).sum();
+            let mut budget = IndexBudget::default();
+            for p in cache.index.keys().map(Path::new) {
+                let root = self.meta.roots.iter().find(|r| p.starts_with(r))?;
+                budget.retain(p, root, Some(root) == home.as_ref());
             }
-            let shallow = shallow_directory(&path, root, is_home);
-            if retain || shallow {
-                let row = self.row(id, &path);
-                if primary_application(&path) {
-                    s.applications.push(DiskApplication::from(&row));
-                    refresh_apps = true;
+            for (id, path) in added {
+                let root = self.meta.roots.iter().find(|r| path.starts_with(r))?;
+                let is_home = Some(root) == home.as_ref();
+                let retain = budget.retain(&path, root, is_home);
+                if !retain {
+                    cache.index_complete = false;
                 }
-                if retain {
-                    cache.index.insert(row.path.clone(), row.clone());
-                }
-                if shallow {
-                    if s.entries.len() < MAX_SHALLOW_DIRECTORY_ROWS
-                        && bytes + entry_bytes(&row) <= MAX_SHALLOW_BYTES
-                    {
-                        bytes += entry_bytes(&row);
-                        s.entries.push(row);
-                    } else {
-                        limited = true;
+                let shallow = shallow_directory(&path, root, is_home);
+                if retain || shallow {
+                    let row = self.row(id, &path);
+                    if primary_application(&path) {
+                        s.applications.push(DiskApplication::from(&row));
+                        bundle_changed |= installed(&path);
+                        associations_changed = true;
+                    }
+                    if retain {
+                        cache.index.insert(row.path.clone(), row.clone());
+                    }
+                    if shallow {
+                        if s.entries.len() < MAX_SHALLOW_DIRECTORY_ROWS
+                            && bytes + entry_bytes(&row) <= MAX_SHALLOW_BYTES
+                        {
+                            bytes += entry_bytes(&row);
+                            s.entries.push(row);
+                        } else {
+                            limited = true;
+                        }
                     }
                 }
             }
@@ -473,7 +514,7 @@ impl CompactTree {
         for i in &self.meta.exclusions {
             issue(s, Path::new(&i.path), &i.kind, i.message.clone());
         }
-        let totals = self.totals();
+        let totals = self.totals(&links);
         s.allocated_bytes = totals.allocated;
         s.logical_bytes = totals.logical;
         s.scanned_directories = totals.directories;
@@ -497,15 +538,44 @@ impl CompactTree {
         s.entries.extend(samples);
         s.entries.sort_unstable_by(rank);
         s.treemap_entries = self.projection(&links, s);
-        if refresh_apps {
+        if bundle_changed || associations_changed {
+            s.applications = attribute_applications(
+                run,
+                &s.entries,
+                std::mem::take(&mut s.applications),
+                bundle_changed,
+            );
+        } else if support_changed {
+            // Updated summary rows already contain CompactTree rollups. Index
+            // them once so a large Containers directory isn't searched once
+            // per app. An omitted shallow row can still be resolved in CUBT.
+            let rows: HashMap<_, _> = s
+                .entries
+                .iter()
+                .map(|row| (row.path.as_str(), row.allocated_bytes))
+                .collect();
             for app in &mut s.applications {
-                app.associated_paths.clear();
-                app.support_bytes = 0;
+                app.support_bytes = app
+                    .associated_paths
+                    .iter()
+                    .filter_map(|p| {
+                        rows.get(p.as_str()).copied().or_else(|| {
+                            let id = links.find(self, Path::new(p))?;
+                            Some(self.dirs[id as usize].rollup_alloc)
+                        })
+                    })
+                    .sum();
             }
-            *scratch.snapshot.lock().ok()? = s.clone();
-            s.applications = application_attribution(&scratch);
         }
-        self.compact_if_needed();
+        if !removed.is_empty() {
+            self.compact_if_needed();
+        }
+        if self.dirs.len() == links.first.len() {
+            let _ = self.meta.links.set(links);
+        }
+        run.compact
+            .trace
+            .add("snapshot_ms", snapshot_start.elapsed());
         Some(cache)
     }
 }

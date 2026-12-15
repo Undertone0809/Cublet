@@ -225,7 +225,9 @@ pub fn run() -> Result<(), String> {
     crate::macdisk::enable_background_watcher();
     let stdin = io::stdin();
     let stdout = io::BufWriter::new(io::stdout().lock());
-    run_stream(stdin.lock(), stdout)
+    let result = run_stream(stdin.lock(), stdout);
+    crate::macdisk::join_disk_persistence();
+    result
 }
 
 fn run_stream(input: impl BufRead, mut output: impl Write) -> Result<(), String> {

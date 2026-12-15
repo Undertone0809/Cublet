@@ -566,9 +566,9 @@ pub(super) fn select(key: &str, policy: u32, id: &str) {
     save(&directory, &mut state);
 }
 
-/// Preserve both comparison choices while admitting a successor. Callers
-/// hold the storage lock through publication so these files cannot rotate.
-pub(super) fn publication_baselines(key: &str, policy: u32) -> Vec<PathBuf> {
+/// Resolve the adjacent, selected and local-day endpoints under the publication
+/// lock. The current file itself can be pinned before the first comparison.
+pub(super) fn publication_baselines(key: &str, policy: u32, completion_ms: u64) -> Vec<PathBuf> {
     let Some(directory) = cache_directory() else {
         return Vec::new();
     };
@@ -577,44 +577,61 @@ pub(super) fn publication_baselines(key: &str, policy: u32) -> Vec<PathBuf> {
     };
     let catalog = sync(&directory, &mut state);
     let scope = scope_id(key, policy);
+    let rows = catalog
+        .records
+        .iter()
+        .filter(|row| row.key == key && row.policy == policy);
+    let adjacent = rows.clone().find(|row| !row.is_current());
     let selected = catalog
         .selections
         .iter()
-        .find(|entry| entry.scope_id == scope);
-    let mut older = catalog
-        .records
-        .iter()
-        .filter(|row| row.key == key && row.policy == policy && !row.is_current());
-    let mut protected: Vec<_> = older
-        .clone()
-        .next()
-        .and_then(Record::path)
+        .find(|entry| entry.scope_id == scope)
+        .and_then(|entry| rows.clone().find(|row| row.summary.id == entry.id));
+
+    // Match resolveGrowthBaseline: last measurement before local midnight,
+    // otherwise the first on this day (including a sole, still-current scan).
+    let anchor = day(completion_ms).and_then(|today| {
+        let eligible = rows.filter(|row| row.summary.updated_at_ms <= completion_ms);
+        eligible
+            .clone()
+            .filter(|row| day(row.summary.updated_at_ms).is_some_and(|date| date < today))
+            .min_by_key(|row| {
+                (
+                    std::cmp::Reverse((row.summary.updated_at_ms, row.summary.started_at_ms)),
+                    &row.summary.id,
+                )
+            })
+            .or_else(|| {
+                eligible
+                    .filter(|row| day(row.summary.updated_at_ms) == Some(today))
+                    .min_by_key(|row| {
+                        (
+                            row.summary.updated_at_ms,
+                            row.summary.started_at_ms,
+                            &row.summary.id,
+                        )
+                    })
+            })
+    });
+    [adjacent, selected, anchor]
         .into_iter()
-        .collect();
-    if let Some(path) = selected
-        .and_then(|entry| older.find(|row| row.summary.id == entry.id))
-        .and_then(Record::path)
-    {
-        protected.push(path);
-    }
-    protected
+        .flatten()
+        .filter_map(Record::path)
+        .collect()
 }
-// Before adjacent rotation, retain the outgoing previous generation under its
-// stable ID. The hard link shares the immutable inode until previous is replaced.
-pub(super) fn archive_previous(key: &str, write_id: u64) -> bool {
+
+// The immutable hard link survives replacement of current or previous. A
+// silent flush can preserve one pinned current without rotating adjacent.
+pub(super) fn archive_snapshot(path: &Path, write_id: u64, required: bool) -> bool {
     let Ok(_storage) = cache_storage_lock().lock() else {
         return false;
     };
-    let Some(previous) = previous_cache_file(key) else {
-        return false;
+    // An absent/invalid adjacent file has nothing to rotate. For a known
+    // pin, any failed revalidation must leave the old current in place.
+    let Some(row) = stamp(path).and_then(|identity| header(path, identity)) else {
+        return !required;
     };
-    let Some(identity) = stamp(&previous) else {
-        return true;
-    };
-    let Some(row) = header(&previous, identity) else {
-        return true;
-    };
-    let Some(directory) = previous.parent() else {
+    let Some(directory) = path.parent() else {
         return false;
     };
     let destination = directory.join(format!("retained-{}.json", row.summary.id));
@@ -626,7 +643,7 @@ pub(super) fn archive_previous(key: &str, write_id: u64) -> bool {
         std::process::id(),
         now_ms()
     ));
-    let ok = fs::hard_link(&previous, &temporary)
+    let ok = fs::hard_link(path, &temporary)
         .and_then(|()| fs::rename(&temporary, destination))
         .is_ok();
     let _ = fs::remove_file(temporary);

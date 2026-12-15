@@ -376,6 +376,27 @@ pub(super) fn read_cache(path: &Path, with_details: bool) -> Option<Cache> {
     Some(cache(header, index, details))
 }
 
+// A reopened navigation index is lazy and deliberately excludes history.
+// Load just that second table for the first patch of this exact generation.
+pub(super) fn read_details(path: &Path, key: &str, id: &str) -> Option<FileDetails> {
+    let mut file = open_cache_file(path)?;
+    if !is_binary(&mut file)? {
+        let cache = decode_legacy(&read_legacy(file)?)?;
+        return (cache.key == key && cache.snapshot.scan_id == id).then_some(cache.file_details);
+    }
+    let size = file.metadata().ok()?.len();
+    let parts = sections(&mut file, size)?;
+    let bytes = parts.header.read(&mut file)?;
+    let header = decode_header(&bytes)?;
+    if header.key != key || header.snapshot.scan_id != id {
+        return None;
+    }
+    decode_details(
+        &parts.details.read(&mut file)?,
+        root_prefix(&header.snapshot.roots),
+    )
+}
+
 // Reopen a navigation snapshot without materializing either packed table.
 // Compact and older unprojected headers need the index to reconstruct the
 // missing projection, while legacy v3 still uses the original JSON reader.
@@ -519,21 +540,39 @@ impl Write for BoundedBuffer {
 }
 
 pub(super) fn encode(cache: &Cache, limit: u64, navigation_projection: bool) -> Option<Vec<u8>> {
-    if cache.index.len() > max_index_rows() || cache.file_details.rows.len() > MAX_DETAIL_ROWS {
+    encode_tables(
+        cache,
+        &cache.index,
+        &cache.file_details,
+        limit,
+        navigation_projection,
+    )
+}
+
+pub(super) fn encode_tables(
+    cache: &Cache,
+    index: &DirectoryIndex,
+    details: &FileDetails,
+    limit: u64,
+    navigation_projection: bool,
+) -> Option<Vec<u8>> {
+    if index.len() > max_index_rows() || details.rows.len() > MAX_DETAIL_ROWS {
         return None;
     }
     if navigation_projection && !cache.index_complete && cache.snapshot.status == "complete" {
-        if let Some(bytes) = encode_with_projection(cache, limit, true, true) {
+        if let Some(bytes) = encode_with_projection(cache, index, details, limit, true, true) {
             return Some(bytes);
         }
     }
     // Optional negative lookup data must not displace the projection, index,
     // or historical details under the existing publication budget.
-    encode_with_projection(cache, limit, navigation_projection, false)
+    encode_with_projection(cache, index, details, limit, navigation_projection, false)
 }
 
 fn encode_with_projection(
     cache: &Cache,
+    index: &DirectoryIndex,
+    details: &FileDetails,
     limit: u64,
     navigation_projection: bool,
     with_absence: bool,
@@ -548,8 +587,8 @@ fn encode_with_projection(
     const SEAL_FIELD: &[u8] = b"\"navigation_index_seal\":\"";
     const ABSENCE_FIELD: &[u8] = b"\"navigation_absence_v1\":\"";
     const PLACEHOLDER: &str = "0000000000000000";
-    let mut absence = with_absence
-        .then(|| NavigationAbsence(vec![0; NavigationAbsence::size(cache.index.len())]));
+    let mut absence =
+        with_absence.then(|| NavigationAbsence(vec![0; NavigationAbsence::size(index.len())]));
     let absence_placeholder = absence
         .as_ref()
         .map(|proof| "0".repeat(16 + proof.0.len() * 2));
@@ -571,9 +610,9 @@ fn encode_with_projection(
     })?;
     let header_end = buffer.bytes.len();
     buffer.section(|buffer| {
-        buffer.count(cache.index.len())?;
+        buffer.count(index.len())?;
         let mut expanded = 0;
-        for (key, row) in &cache.index {
+        for (key, row) in index {
             account_expanded_path(&mut expanded, key.len())?;
             IndexRow::new(key, row, prefix).write(buffer)?;
             if let Some(proof) = &mut absence {
@@ -585,9 +624,9 @@ fn encode_with_projection(
     })?;
     let index_end = buffer.bytes.len();
     buffer.section(|buffer| {
-        buffer.count(cache.file_details.rows.len())?;
+        buffer.count(details.rows.len())?;
         let mut expanded = 0;
-        for (path, &(bytes, logical)) in &cache.file_details.rows {
+        for (path, &(bytes, logical)) in &details.rows {
             account_expanded_path(&mut expanded, path.len())?;
             let path = PackedPath::new(path, prefix);
             if !buffer.room(path.len() + var_len(bytes) + var_len(logical)) {
@@ -929,6 +968,7 @@ fn decode_details(mut input: &[u8], prefix: Option<&str>) -> Option<FileDetails>
         let path = read_path(&mut input, prefix, &mut expanded)?;
         let bytes = read_var(&mut input)?;
         let logical = read_var(&mut input)?;
+        details.bytes += FileDetails::cost(Path::new(path.as_ref()));
         if details
             .rows
             .insert(path.into_owned(), (bytes, logical))

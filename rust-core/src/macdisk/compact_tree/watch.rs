@@ -69,8 +69,17 @@ pub(in crate::macdisk) fn fail_full(id: &str, reason: String) {
     }
 }
 
+pub(super) fn retire(source: &str) {
+    let mut guard = ACTIVE.lock().unwrap();
+    if guard.as_ref().is_some_and(|a| a.scan_id == source) {
+        *guard = None;
+        *LAST.lock().unwrap() = None;
+        notify();
+    }
+}
+
 pub(super) fn install(run: &Run, tree: &CompactTree, method: &str) {
-    if THREAD.get().is_none() || run.compact.inspection {
+    if !enabled() || (run.compact.inspection && method != "cached") {
         return;
     }
     let m = &tree.meta;
@@ -142,12 +151,16 @@ pub(in crate::macdisk) fn enable_background_watcher() {
         handle.thread().clone()
     });
 }
+const QUIET_MS: u64 = 5_000;
+const MAX_DEBOUNCE_MS: u64 = 30_000;
+const MIN_INTERVAL: Duration = Duration::from_secs(30);
+
 fn sync_delay(status: &fsevents::WatchStatus, now: u64, throttle: Duration) -> Option<Duration> {
     if status.dirty_count == 0 || status.needs_full {
         return None;
     }
-    let quiet = status.last_event_at_ms.saturating_add(4_000);
-    let deadline = status.first_event_at_ms.saturating_add(15_000);
+    let quiet = status.last_event_at_ms.saturating_add(QUIET_MS);
+    let deadline = status.first_event_at_ms.saturating_add(MAX_DEBOUNCE_MS);
     Some(Duration::from_millis(quiet.min(deadline).saturating_sub(now)).max(throttle))
 }
 
@@ -174,7 +187,7 @@ fn background() {
         // Admission is atomic with user requests under the ordinary registry
         // lock. A scope switch invalidates the captured generation.
         let _ = start_disk_scan_mode_impl(path, true, protected, None, false, Some(&id));
-        next = Instant::now() + Duration::from_secs(10);
+        next = Instant::now() + MIN_INTERVAL;
     }
 }
 pub(super) fn enabled() -> bool {
@@ -203,23 +216,23 @@ mod tests {
             needs_full: false,
         };
         assert_eq!(
-            sync_delay(&status, 5_999, Duration::ZERO),
+            sync_delay(&status, 6_999, Duration::ZERO),
             Some(Duration::from_millis(1))
         );
         assert_eq!(
-            sync_delay(&status, 6_000, Duration::ZERO),
+            sync_delay(&status, 7_000, Duration::ZERO),
             Some(Duration::ZERO)
         );
-        status.last_event_at_ms = 15_999;
+        status.last_event_at_ms = 30_999;
         assert_eq!(
-            sync_delay(&status, 15_999, Duration::ZERO),
+            sync_delay(&status, 30_999, Duration::ZERO),
             Some(Duration::from_millis(1))
         );
         assert_eq!(
-            sync_delay(&status, 16_000, Duration::ZERO),
+            sync_delay(&status, 31_000, Duration::ZERO),
             Some(Duration::ZERO)
         );
         let throttle = Duration::from_secs(10);
-        assert_eq!(sync_delay(&status, 16_000, throttle), Some(throttle));
+        assert_eq!(sync_delay(&status, 31_000, throttle), Some(throttle));
     }
 }
