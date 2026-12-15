@@ -63,6 +63,9 @@ import {
   type DiskPermissionInfo,
 } from "./lib/permissions";
 import { DesktopShell, type DesktopPage } from "./components/DesktopShell";
+import { FeedbackDialog } from "./components/FeedbackDialog";
+import type { FeedbackContext } from "./lib/feedback";
+import { useTheme } from "./lib/theme-context";
 import { SettingsPanel } from "./components/SettingsPanel";
 import { AppIcon } from "./components/AppIcon";
 import { AppUninstallDialog } from "./components/AppUninstallDialog";
@@ -93,6 +96,8 @@ const palette = [
 export default function MacApp() {
   const { locale, setLocale } = useI18n();
   const reducedMotion = useReducedMotion();
+  const { theme } = useTheme();
+  const [feedback, setFeedback] = useState<FeedbackContext | null>(null);
 
   const tr = (zh: string, en: string) => (locale === "zh" ? zh : en);
   const labels: Record<DesktopPage, string> = {
@@ -1132,6 +1137,10 @@ export default function MacApp() {
     setPage(id);
     setQuery("");
   }
+  function openFeedback(source: FeedbackContext["source"]) {
+    setFeedback({ source, theme, locale, view: page, permissionStatus: permissionInfo?.status ?? "unknown" });
+  }
+
   const showCodex = page === "codex" && hasProtectedAccess;
   const workspaceLayout = showCodex ? "embedded" : page === "explorer" || page === "applications" ? "canvas" : "scroll";
 
@@ -1143,6 +1152,8 @@ export default function MacApp() {
         navigationLabel={tr("主导航", "Main navigation")}
         layout={workspaceLayout}
         onNavigate={navigate}
+        feedbackLabel={tr("反馈", "Feedback")}
+        onFeedback={() => openFeedback("sidebar")}
       >
         {showCodex ? (
           <Suspense fallback={
@@ -1464,6 +1475,7 @@ export default function MacApp() {
             {page === "ai" && <Suspense fallback={<div className="disk-empty" role="status">{tr("正在加载…", "Loading…")}</div>}><AIConnection locale={locale} /></Suspense>}
             {page === "settings" && (
               <SettingsPanel
+                onFeedback={() => openFeedback("settings")}
                 info={permissionInfo}
                 checking={checkingPermission}
                 scanActive={!!activeId}
@@ -1474,6 +1486,7 @@ export default function MacApp() {
           </>
         )}
       </DesktopShell>
+      {feedback && <FeedbackDialog context={feedback} onClose={() => setFeedback(null)} />}
       <PermissionOnboarding
         open={permissionOpen}
         onClose={() => setPermissionOpen(false)}

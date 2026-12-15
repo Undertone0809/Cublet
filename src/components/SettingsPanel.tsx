@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { CircleCheck, ExternalLink, RefreshCw, ShieldAlert } from "lucide-react";
+import { CircleCheck, ExternalLink, MessageSquare, RefreshCw, ShieldAlert } from "lucide-react";
 import { Button } from "./ui/button";
 import { AnimatedSegmentedControl } from "./ui/animated-segmented-control";
 import { IconButton } from "./ui/icon-button";
@@ -17,12 +17,14 @@ export function SettingsPanel({
   scanActive,
   onCheck,
   onSetup,
+  onFeedback,
 }: {
   info: DiskPermissionInfo | null;
   checking: boolean;
   scanActive: boolean;
   onCheck: () => void;
   onSetup: () => void;
+  onFeedback: () => void;
 }) {
   const { locale, setLocale } = useI18n();
   const { theme, setTheme } = useTheme();
@@ -232,6 +234,17 @@ export function SettingsPanel({
       <h2 className="settings-heading" id="community-settings">{tr("社区与反馈", "Community & Feedback")}</h2>
       <p id="community-links-browser-hint" className="sr-only">{tr("将在系统默认浏览器中打开。", "Opens in your default browser.")}</p>
       <section className="settings-group" aria-labelledby="community-settings">
+        <div className="setting-row">
+          <div>
+            <strong>{tr("发送应用内反馈", "Send In-App Feedback")}</strong>
+            <p>{tr("向 Cublet 团队反馈问题或建议，查看处理进度。", "Share a problem or suggestion with the Cublet team and track its status.")}</p>
+          </div>
+          <div className="setting-value">
+            <Button variant="outline" onClick={onFeedback} aria-haspopup="dialog">
+              <MessageSquare size={14} aria-hidden="true" />{tr("发送反馈", "Send feedback")}
+            </Button>
+          </div>
+        </div>
         <div className="setting-row">
           <div>
             <strong>{tr("提建议 / 报告问题", "Issues & Feature Requests")}</strong>

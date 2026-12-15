@@ -1,5 +1,10 @@
 # Cublet changelog
 
+## 0.7.2 · 2026-12-16
+
+- Open **Feedback** from the sidebar or Settings to report a bug or performance issue, request a feature, ask a question, or share other feedback. Attach up to five optional screenshots and track submissions from this device in **My feedback**.
+- Review the non-personal device information before sending or turn it off. Cublet collects no local paths, file names, or scan data as feedback telemetry.
+
 ## 0.7.1 · 2026-12-15
 
 - **File-level FSEvents & self-verifying dense-directory ledger (`CUBD v1`)**: Upgrade native macOS FSEvents tracking to file-level notifications (`kFSEventStreamCreateFlagFileEvents`) with bounded per-directory and global collapse, paired with an optional lazy-seekable `.dense.cubd` companion for flat directories with 1,024+ files (such as Chromium/Electron/WeChat `Cache_Data` folders with 27k–129k files). Single-file cache churn now updates via targeted metadata verification in ~2–5 ms instead of re-enumerating 127k+ cold APFS vnodes (previously 1.4–3.5 s per directory), with automatic fail-closed fallback on hardlinks, subdirectories, case-only APFS renames, exclusions, or integrity mismatches.

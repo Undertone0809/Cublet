@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, shell, nativeImage, nativeTheme, clipboard } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, net, shell, nativeImage, nativeTheme, clipboard } = require('electron');
 const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -14,6 +14,7 @@ const { createAgentSkillSync } = require('./skill-sync.cjs');
 
 const {createEntryActions} = require('./file-actions.cjs');
 const {createDiskPermissions} = require('./permissions.cjs');
+const { createFeedbackService } = require('./feedback.cjs');
 const { createCommunityLinks } = require('./community-links.cjs');
 const {createAppIconStore} = require('./app-icons.cjs');
 const { createApplicationService } = require('./application-service.cjs');
@@ -21,6 +22,16 @@ const { createUninstallInventory } = require('./uninstall-inventory.cjs');
 const { createRendererBoundary } = require('./renderer-boundary.cjs');
 const diskPermissions = createDiskPermissions({app, shell});
 const communityLinks = createCommunityLinks({ shell });
+const feedback = createFeedbackService({ app, dialog, netFetch: (url, options) => net.fetch(url, options) });
+const feedbackMethods = new Map([
+  ['feedback_get_environment', feedback.getEnvironmentPreview],
+  ['feedback_pick_images', () => feedback.pickImages(mainWindow)],
+  ['feedback_stage_image', feedback.stageImage],
+  ['feedback_remove_image', feedback.removeStagedImage],
+  ['feedback_clear_images', feedback.clearStagedImages],
+  ['feedback_submit', feedback.submitFeedback],
+  ['feedback_list', feedback.listTickets],
+]);
 const appIcons = createAppIconStore({app, nativeImage});
 const appUninstaller = createApplicationService({ app, shell, invokeNative: invokeCore });
 const uninstallInventory = createUninstallInventory(app);
@@ -251,7 +262,9 @@ function createWindow() {
   } else {
     mainWindow.loadURL(developmentUrl);
   }
+  mainWindow.webContents.on('did-start-loading', feedback.clearStagedImages);
   mainWindow.on('closed', () => {
+    feedback.clearStagedImages();
     mainWindow = undefined;
     for (const scanId of activeScanIds) void invokeCore('cancel_disk_scan', {scanId}).catch(() => {});
   });
@@ -268,13 +281,14 @@ ipcMain.handle('updates:command', (event, command) => {
 function handleCoreRequest(event, request) {
   rendererBoundary.requireSender(event, mainWindow?.webContents);
   if (coreShutdown.quitting) throw new Error('Electron application is shutting down');
-  if (!request || typeof request.method !== 'string' || !(RPC_METHODS.has(request.method) || ['get_agent_connection', 'copy_agent_connection_prompt', 'get_agent_skill_status', 'reveal_path', 'get_trash_path', 'get_path_details', 'preview_trash_entry', 'trash_entry', 'get_disk_permissions', 'open_disk_privacy_settings', 'open_community_link', 'get_app_icon', 'set_window_appearance', 'search_applications', 'preview_app_uninstall', 'execute_app_uninstall', 'get_cleanup_disposition', 'set_cleanup_disposition'].includes(request.method))) {
+  if (!request || typeof request.method !== 'string' || !(feedbackMethods.has(request.method) || RPC_METHODS.has(request.method) || ['get_agent_connection', 'copy_agent_connection_prompt', 'get_agent_skill_status', 'reveal_path', 'get_trash_path', 'get_path_details', 'preview_trash_entry', 'trash_entry', 'get_disk_permissions', 'open_disk_privacy_settings', 'open_community_link', 'get_app_icon', 'set_window_appearance', 'search_applications', 'preview_app_uninstall', 'execute_app_uninstall', 'get_cleanup_disposition', 'set_cleanup_disposition'].includes(request.method))) {
     throw new Error('Unsupported or malformed Rust core request');
   }
-  if (updateShutdownPending && (MUTATIONS.test(request.method) || ['start_disk_scan', 'inspect_disk_directory', 'trash_entry'].includes(request.method))) {
+  if (updateShutdownPending && (MUTATIONS.test(request.method) || ['start_disk_scan', 'inspect_disk_directory', 'trash_entry', 'feedback_submit'].includes(request.method))) {
     throw new Error('Cublet is preparing to install an update');
   }
   const params = request.params && typeof request.params === 'object' ? request.params : {};
+  if (feedbackMethods.has(request.method)) return feedbackMethods.get(request.method)(params);
   if (request.method === 'get_agent_skill_status') {
     return startupSkillSync.then(() => agentSkillSync.getStatus());
   }
@@ -344,7 +358,7 @@ function handleCoreRequest(event, request) {
 
 ipcMain.handle('core:invoke', (event, request) => {
   const result = handleCoreRequest(event, request);
-  return request && (MUTATIONS.test(request.method) || request.method === 'trash_entry')
+  return request && (MUTATIONS.test(request.method) || request.method === 'trash_entry' || request.method === 'feedback_submit')
     ? mutationTracker.track(result) : result;
 });
 

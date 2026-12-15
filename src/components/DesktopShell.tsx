@@ -1,6 +1,7 @@
 import { useState, type CSSProperties, type ReactNode } from "react";
-import { Layers, Link2, Monitor, Settings, ShieldCheck } from "lucide-react";
+import { Layers, Link2, MessageSquare, Monitor, Settings, ShieldCheck } from "lucide-react";
 import { version } from "../../package.json";
+import { Button } from "./ui/button";
 import { BrandLogo } from "./BrandLogo";
 import { WindowTitlebar } from "./WindowTitlebar";
 
@@ -14,12 +15,14 @@ const icons = {
 export type DesktopPage = keyof typeof icons;
 const pages = Object.keys(icons) as DesktopPage[];
 
-export function DesktopShell({ page, labels, navigationLabel, layout, onNavigate, children }: {
+export function DesktopShell({ page, labels, navigationLabel, layout, onNavigate, feedbackLabel, onFeedback, children }: {
   page: DesktopPage;
   labels: Record<DesktopPage, string>;
   navigationLabel: string;
   layout: "canvas" | "scroll" | "embedded";
   onNavigate: (page: DesktopPage) => void;
+  feedbackLabel: string;
+  onFeedback: () => void;
   children: ReactNode;
 }) {
   const [hover, setHover] = useState({ index: 0, visible: false, glide: false });
@@ -63,7 +66,12 @@ export function DesktopShell({ page, labels, navigationLabel, layout, onNavigate
             );
           })}
         </nav>
-        <div className="sidebar-footer">{version}</div>
+        <div className="sidebar-footer">
+          <span>{version}</span>
+          <Button variant="ghost" size="sm" onClick={onFeedback} aria-label={feedbackLabel} aria-haspopup="dialog">
+            <MessageSquare size={14} aria-hidden="true" />{feedbackLabel}
+          </Button>
+        </div>
       </aside>
       <main className="app-main">
         <div
