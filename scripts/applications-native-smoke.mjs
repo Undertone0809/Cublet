@@ -277,7 +277,8 @@ try {
   delete env.ELECTRON_START_URL;
   delete env.ELECTRON_REMOTE_DEBUGGING_PORT;
   delete env.ELECTRON_RUN_AS_NODE;
-  for (const limit of [64, 256]) {
+  assert.deepEqual(readCacheSettings(env), { limitMiB: 1024, usedBytes: 0 }, 'Default cache limit must be 1024 MiB');
+  for (const limit of [64, 256, 512, 1024]) {
     await writeFile(cacheSettings, `${limit}\n`);
     assert.deepEqual(readCacheSettings(env), { limitMiB: limit, usedBytes: 0 }, 'Build a debug sidecar that honors MSM_DISK_CACHE_ROOT');
   }

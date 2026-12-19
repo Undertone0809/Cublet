@@ -16,7 +16,7 @@ const MAX_PACKED_PREFIX_BYTES: usize = 1024;
 fn max_index_rows() -> usize {
     // Scanning inserts each source root directly; those rows do not consume
     // the index allowance used for retained descendant directories.
-    cache_policy(512).index_rows + MAX_SNAPSHOT_ROOTS
+    cache_policy(DEFAULT_CACHE_LIMIT_MIB).index_rows + MAX_SNAPSHOT_ROOTS
 }
 
 #[derive(Serialize)]

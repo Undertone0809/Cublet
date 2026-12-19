@@ -48,10 +48,10 @@ const RESERVED_SHALLOW_DIRECTORIES: usize = 20_000;
 const RESERVED_DIRECT_INDEX_BYTES: usize = 8 * 1024 * 1024;
 const RESERVED_SHALLOW_INDEX_BYTES: usize = 8 * 1024 * 1024;
 const MAX_DIRECTORY_PAGE: usize = 500;
-// Decoder safety ceiling follows the largest supported publication envelope.
-// Actual snapshot admission is derived from its shared disk budget below.
-const MAX_CACHE_FILE_BYTES: u64 = 512 * MIB / 2;
-const DEFAULT_CACHE_LIMIT_MIB: u64 = 256;
+// Per-snapshot CUBC decoder/encoder safety ceiling (256 MiB); total shared
+// disk cache admission follows the configured cache limit below (up to 1024 MiB).
+const MAX_CACHE_FILE_BYTES: u64 = 256 * MIB;
+const DEFAULT_CACHE_LIMIT_MIB: u64 = 1024;
 const MIB: u64 = 1024 * 1024;
 const CACHE_APP_DIRECTORY: &str = "com.zeeland.codex-storage-manager";
 #[cfg(test)]
@@ -241,8 +241,10 @@ impl FileDetails {
     fn limits(limit_mib: u64) -> (usize, usize) {
         match limit_mib {
             64 => (25_000, 4 * MIB as usize),
-            512 => (100_000, 16 * MIB as usize),
-            _ => (50_000, 8 * MIB as usize),
+            256 => (50_000, 8 * MIB as usize),
+            // 512 MiB and 1024 MiB share the top per-snapshot row cap so
+            // snapshots stay compact and CUBC-compatible across releases.
+            _ => (100_000, 16 * MIB as usize),
         }
     }
 
@@ -433,13 +435,16 @@ fn cache_policy(limit_mib: u64) -> CachePolicy {
             index_rows: 50_000,
             index_bytes: 24 * MIB as usize,
         },
-        512 => CachePolicy {
-            index_rows: 300_000,
-            index_bytes: 96 * MIB as usize,
-        },
-        _ => CachePolicy {
+        256 => CachePolicy {
             index_rows: 150_000,
             index_bytes: 48 * MIB as usize,
+        },
+        // 512 MiB and 1024 MiB share the per-snapshot CUBC index cap so
+        // snapshots stay fast and compatible while 1024 MiB expands total
+        // shared disk headroom for CUBT trees and retained growth history.
+        _ => CachePolicy {
+            index_rows: 300_000,
+            index_bytes: 96 * MIB as usize,
         },
     }
 }
@@ -1331,7 +1336,7 @@ pub struct DiskCacheSettings {
     pub used_bytes: u64,
 }
 fn supported_cache_limit(limit_mib: u64) -> bool {
-    matches!(limit_mib, 64 | 256 | 512)
+    matches!(limit_mib, 64 | 256 | 512 | 1024)
 }
 fn read_cache_limit(path: &Path) -> u64 {
     use std::io::Read;
@@ -1396,7 +1401,7 @@ pub fn get_disk_cache_settings() -> Result<DiskCacheSettings, String> {
 }
 pub fn set_disk_cache_limit(limit_mib: u64) -> Result<DiskCacheSettings, String> {
     if !supported_cache_limit(limit_mib) {
-        return Err("Disk cache limit must be 64, 256 or 512 MiB".into());
+        return Err("Disk cache limit must be 64, 256, 512 or 1024 MiB".into());
     }
     let _guard = cache_storage_lock()
         .lock()
@@ -11492,7 +11497,7 @@ mod tests {
                     .join(format!("{n:05}-{}", "long-name-".repeat(40)))
             })
             .collect();
-        let retained: Vec<_> = [64, 256, 512]
+        let retained: Vec<_> = [64, 256, 512, 1024]
             .into_iter()
             .map(|tier| {
                 let mut budget = IndexBudget {
@@ -11505,7 +11510,15 @@ mod tests {
                     .count()
             })
             .collect();
-        assert!(retained[0] > 0 && retained[0] < retained[1] && retained[1] < retained[2]);
+        assert!(
+            retained[0] > 0
+                && retained[0] < retained[1]
+                && retained[1] < retained[2]
+                && retained[3] == retained[2]
+        );
+        assert!(FileDetails::limits(64).0 < FileDetails::limits(256).0);
+        assert!(FileDetails::limits(256).0 < FileDetails::limits(512).0);
+        assert_eq!(FileDetails::limits(1024), FileDetails::limits(512));
     }
     #[test]
     fn foreground_open_never_reuses_a_disposable_background_worker() {
@@ -12580,7 +12593,7 @@ mod tests {
         for index in 0..160 {
             fs::write(directory.join(format!("scope-{index}.json")), b"{}").unwrap();
         }
-        for tier in [64, 256, 512] {
+        for tier in [64, 256, 512, 1024] {
             let response = set_disk_cache_limit_at(&directory, &settings, tier).unwrap();
             assert!(response.used_bytes < tier * MIB);
             assert_eq!(cache_files(&directory, false).unwrap().len(), 160);
@@ -12595,12 +12608,13 @@ mod tests {
         let directory = root.join("snapshots");
         let settings = root.join("settings/disk-cache-limit");
         fs::create_dir(&directory).unwrap();
-        assert_eq!(read_cache_limit(&settings), 256);
+        assert_eq!(read_cache_limit(&settings), 1024);
         fs::create_dir_all(settings.parent().unwrap()).unwrap();
         fs::write(&settings, b"128\n").unwrap();
-        assert_eq!(read_cache_limit(&settings), 256);
+        assert_eq!(read_cache_limit(&settings), 1024);
         assert!(!supported_cache_limit(128));
         assert!(supported_cache_limit(512));
+        assert!(supported_cache_limit(1024));
         let names = ["old.json", "recent.json", "scope.partial.json"];
         let chunk = vec![0x5a; MIB as usize];
         for name in names {
@@ -12631,10 +12645,54 @@ mod tests {
             serde_json::json!({"limitMiB": 64, "usedBytes": measured})
         );
         assert_eq!(read_cache_limit(&settings), 64);
-        assert!(set_disk_cache_limit(96).is_err());
+        let raised = set_disk_cache_limit_at(&directory, &settings, 1024).unwrap();
+        assert_eq!(raised.limit_mib, 1024);
+        assert_eq!(raised.used_bytes, measured);
+        assert_eq!(read_cache_limit(&settings), 1024);
+        let err = set_disk_cache_limit(96).unwrap_err();
+        assert!(err.contains("1024"), "unexpected error: {err}");
         fs::remove_dir_all(&directory).unwrap();
-        assert_eq!(read_cache_limit(&settings), 64);
+        assert_eq!(read_cache_limit(&settings), 1024);
         assert!(cache_files(&directory, false).unwrap().is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn default_1024_mib_cache_budget_admits_above_512_mib_envelopes() {
+        let _guard = CACHE_TEST_LOCK.lock().unwrap();
+        struct Restore(Option<(PathBuf, Option<Vec<u8>>)>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                if let Some((path, previous)) = self.0.take() {
+                    if let Some(bytes) = previous {
+                        let _ = fs::write(&path, bytes);
+                    } else {
+                        let _ = fs::remove_file(&path);
+                    }
+                }
+            }
+        }
+        let _restore = Restore(cache_limit_path().map(|p| {
+            let prev = fs::read(&p).ok();
+            (p, prev)
+        }));
+        let root = fixture();
+        let directory = root.join("cache-1024");
+        let settings = root.join("settings/disk-cache-limit");
+        fs::create_dir(&directory).unwrap();
+        assert_eq!(read_cache_limit(&settings), DEFAULT_CACHE_LIMIT_MIB);
+        assert_eq!(DEFAULT_CACHE_LIMIT_MIB, 1024);
+        assert_eq!(set_disk_cache_limit(512).unwrap().limit_mib, 512);
+        let db = directory.join("scope.index.sqlite");
+        {
+            let _storage = cache_storage_lock().lock().unwrap();
+            assert!(reserve_incremental_bytes(&db, 600 * MIB).is_err());
+        }
+        assert_eq!(set_disk_cache_limit(1024).unwrap().limit_mib, 1024);
+        {
+            let _storage = cache_storage_lock().lock().unwrap();
+            assert!(reserve_incremental_bytes(&db, 600 * MIB).is_ok());
+            assert!(reserve_incremental_bytes(&db, 1024 * MIB).is_err());
+        }
         fs::remove_dir_all(root).unwrap();
     }
     #[test]

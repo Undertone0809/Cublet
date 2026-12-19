@@ -165,7 +165,11 @@ export function SettingsPanel({
                 aria-label={tr("磁盘索引缓存上限", "Disk index cache limit")}
               >
                 <option value="" disabled>{tr("缓存上限", "Cache limit")}</option>
-                {[64, 256, 512].map((limit) => <option key={limit} value={String(limit)}>{limit} MiB</option>)}
+                {[64, 256, 512, 1024].map((limit) => (
+                  <option key={limit} value={String(limit)}>
+                    {limit === 1024 ? tr("1024 MiB（默认）", "1024 MiB (default)") : `${limit} MiB`}
+                  </option>
+                ))}
               </NativeSelect>
             )}
           </div>
