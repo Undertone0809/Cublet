@@ -10,7 +10,7 @@ Open-source (MIT) macOS 13+ disk space analyzer powered by a native **Rust scann
 # Desktop App + MCP
 brew install --cask undertone0809/tap/cublet
 
-# Standalone MCP kernel only (no Desktop App, ~6.6 MB native Rust binary)
+# Standalone MCP kernel only (no Desktop App, zero-Electron native Rust binary)
 brew install undertone0809/tap/cublet-mcp
 cublet-cleaner --doctor && cublet-cleaner --print-config codex --allow-cleanup
 ```
@@ -18,10 +18,9 @@ cublet-cleaner --doctor && cublet-cleaner --print-config codex --allow-cleanup
 *Apple Silicon & Intel · Signed & notarized · [Direct DMG download](https://cublet.cc/#download) · [APFS guide](https://cublet.cc/guides/apfs-purgeable-space/) · [Launch article](https://cublet.cc/blog/mac-disk-space/) · [Help](https://cublet.cc/help/) · [Release notes](https://cublet.cc/changelog/)*
 
 - **Sub-second FSEvents incremental scans & live sync**: Persistent macOS FSEvents catch-up + compact LZ4 directory tree (`CUBT v1`, 5M+ dirs) keep Space Explorer fresh in the background, turning repeat refreshes on 11M-entry developer disks from ~99 s down to sub-second incremental updates.
-- **Standalone MCP kernel option**: Don't want a desktop app? Install `undertone0809/tap/cublet-mcp` to get all 16 Full MCP tools (including reviewed app uninstall) in one zero-Electron Rust binary, plus `--install-skill`, `--print-config`, `--doctor`, and `--set-disposition`.
-
+- **Standalone MCP v2 kernel option**: Don't want a desktop app? Install `undertone0809/tap/cublet-mcp` to get all 4 synchronous intent-level MCP v2 tools (`disk_inspect`, `disk_reclaim`, `app_uninstall`, `job_status`; optional 2-tool `--profile cleanup` mode) and the slim embedded `cublet` Agent Skill (v3.1) in one zero-Electron Rust binary, plus `--install-skill`, `--print-config`, `--doctor`, and `--set-disposition`.
 - **Growth diff**: Compare two saved scans of the same scope to pinpoint what actually spiked — not just what is largest today.
-- **Safe local MCP cleanup**: In 6 paired APFS development evaluations vs. shell cleanup loops (same Codex config), `cublet-cleaner` used **~73% less recovery time**, **58–66% fewer total tokens**, and **31–50% fewer workload tokens** — with explicit user authorization and active-build protection.
+- **Safe local MCP cleanup (13 developer caches)**: Reuses warm indexes for ~0.2–1.2 s triage and 1.8–4.4 s cleanup previews on an 8.71M-file Mac Home (finishing end-to-end audits in ~35–50 s where bare shell times out at 240 s; on 12k–120k file workspaces, 1 MCP call saves ~40–50% tokens vs. shell while bounded by LLM turn latency), backed by native Darwin `libproc` active-build protection and explicit user authorization.
 - **100% local analysis**: Zero telemetry. Reviewed app uninstall + APFS-aware receipts separating deleted allocation from observed available space.
 
 ![Cublet disk usage treemap in a native development app window with synthetic data](https://cublet.cc/images/cublet-launch-banner.webp)
@@ -50,11 +49,13 @@ Comparison needs compatible completed scans. A missing baseline is shown explici
 
 ### Bring your Agent, with your authorization
 
-Cublet Cleaner exposes local tools through **Model Context Protocol (MCP)**. A compatible client can work toward an available-space target inside an authorized location, using native checks to identify eligible rebuildable Rust targets and Go build caches. Active or uncertain inputs remain protected, and operation receipts distinguish deleted allocation from observed available space. Advanced connections also expose scan, history and preview tools, plus application search and reviewed uninstall.
+Cublet Cleaner exposes **4 synchronous intent-level MCP v2 tools** (`disk_inspect`, `disk_reclaim`, `app_uninstall`, and `job_status`, plus an optional 2-tool `--profile cleanup` mode) through **Model Context Protocol (MCP)**. Inside an authorized location, `disk_reclaim` natively covers **13 rebuildable developer caches**: Rust `target/`, Go build cache, Xcode `DerivedData` (permanently retaining SwiftPM `SourcePackages/checkouts` and `SourcePackages/repositories`), Homebrew, Cargo (`.cargo/registry/cache`), npm, pnpm, yarn, bun, pip, uv, CocoaPods, and Gradle.
+
+Native parallel Darwin `libproc` checks skip active builds and open or memory-mapped files, while high-risk personal and runtime stores (such as WeChat, Photos, `Docker.raw`, Cursor `state.vscdb`, and Ollama/Hugging Face model weights) are reported read-only and never automatically deleted. Warm-index reuse delivers second-scale triage and cleanup previews (with instant fixed-root inventory on uncached cold starts), and operation receipts distinguish deleted allocation from observed APFS available space.
 
 To connect, open **AI connections → Connection instructions** in the desktop app, then copy its setup prompt to your Agent. Use the executable and arguments supplied by your installed version; the client starts the local process over stdio. The app also shows cleanup history.
 
-Cublet bundles an official `cublet` Agent Skill (`skills/cublet/`). When installed in `/Applications/Cublet.app` or `~/Applications/Cublet.app`, Cublet automatically publishes a version-matched Skill snapshot under `~/.local/share/cublet/` and keeps `~/.agents/skills/cublet` plus detected local client skill links in sync on launch and upgrade, without overwriting custom user directories. You can also print the installed binary's embedded guide with `cublet-cleaner --skill`.
+Cublet bundles a slim official `cublet` Agent Skill (v3.1, ~1.6 KB, in `skills/cublet/`). When installed in `/Applications/Cublet.app` or `~/Applications/Cublet.app`, Cublet automatically publishes a version-matched Skill snapshot under `~/.local/share/cublet/` and keeps `~/.agents/skills/cublet` plus detected local client skill links in sync on launch and upgrade, without overwriting custom user directories. You can also print the installed binary's embedded guide with `cublet-cleaner --skill`.
 
 Connecting does not authorize deletion. Authorize the task and exact scope before execution. Build-cache recovery permanently removes eligible outputs, which future builds must regenerate. If Settings selects Trash, these tools report a cleanup-mode conflict. Application uninstall supports the selected permanent or Trash mode and requires explicitly authorized items.
 
@@ -89,7 +90,14 @@ APFS clones, snapshots and hard links may retain blocks after removal. A treemap
 
 ## Performance
 
-### Complete Agent cleanup tasks
+### Real-host MCP v2 (v0.8.1)
+
+Measured on an Apple M4 Pro (macOS 26.6.2, APFS) with real filesystem fixtures and an 8.71M-file Mac Home directory:
+
+- **Engine & warm-index layer**: Warm-index `disk_inspect` returns in **~0.2–1.2 s**, combined `disk_reclaim(..., includeTriage=true)` previews across all 13 native developer cache providers reach synchronous `ready` in **1.8–4.4 s**, uncached cold starts surface instant fixed-root inventory in **~3.6 s**, and compact MCP v2 payloads cut wire volume by **62×–490×** vs. v0.7.2.
+- **End-to-end Agent tasks**: On an 8.71M-file Mac Home read-only audit, bare shell hits the 240 s timeout while Cublet finishes in **~35–50 s**. On smaller 12k–120k file workspaces where wall time is bounded by LLM reasoning turns (~10–15 s per turn), Cublet compresses routine work to **1 MCP call**, cuts tokens by **~40–50%** vs. bare shell (and **4.8×–8.6×** vs. v0.7.2), and enforces active-build locks, SwiftPM retention, Trash-mode respect, and two-turn app uninstall approval.
+
+### Complete Agent cleanup tasks (paired APFS pilot)
 
 In a controlled development evaluation on APFS, Cublet MCP used **about 73% less recovery time**, **58–66% fewer total tokens** and **31–50% fewer workload tokens** than the same Agent working through the shell.
 
@@ -157,7 +165,7 @@ The Rust documentation component provides the standard library license files inc
 
 ## Contribute
 
-Found Cublet useful or want support for another build cache (such as Xcode DerivedData, `node_modules`, Docker, or `uv`)? Star the repository, [open an issue](https://github.com/Undertone0809/Cublet/issues/new/choose), or share feedback with [@zeewasd on X](https://x.com/zeewasd).
+Found Cublet useful or want support for another build cache (such as Bazel, Maven, Poetry, or `sccache`)? Star the repository, [open an issue](https://github.com/Undertone0809/Cublet/issues/new/choose), or share feedback with [@zeewasd on X](https://x.com/zeewasd).
 
 Read [CONTRIBUTING.md](CONTRIBUTING.md) for tests and issue guidelines. Report vulnerabilities using the [private reporting instructions](SECURITY.md). Cublet is an independent project.
 

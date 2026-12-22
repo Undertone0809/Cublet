@@ -10,7 +10,7 @@ MIT 协议开源的 macOS 13+ 磁盘空间分析工具，内置原生 **Rust 扫
 # 桌面端 + 内置 MCP
 brew install --cask undertone0809/tap/cublet
 
-# 仅安装独立 MCP 内核（无需桌面端，约 6.6 MB 纯 Rust 单二进制）
+# 仅安装独立 MCP 内核（无需桌面端，零 Electron 依赖的纯 Rust 单二进制）
 brew install undertone0809/tap/cublet-mcp
 cublet-cleaner --doctor && cublet-cleaner --print-config codex --allow-cleanup
 ```
@@ -18,10 +18,9 @@ cublet-cleaner --doctor && cublet-cleaner --print-config codex --allow-cleanup
 *支持 Apple 芯片与 Intel · Apple 签名公证 · [直接下载 DMG](https://cublet.cc/zh/#download) · [APFS 空间排查](https://cublet.cc/zh/guides/mac-deleted-files-no-space/) · [工具对比](https://cublet.cc/zh/compare/daisydisk-vs-cublet/) · [安装与帮助](https://cublet.cc/help/) · [版本记录](https://cublet.cc/changelog/)*
 
 - **亚秒级 FSEvents 增量扫描与后台实时同步**：基于 macOS 原生 FSEvents 持久追赶与紧凑 LZ4 目录树索引（`CUBT v1`，支持 500 万+ 目录），后台静默同步文件变更；千万级文件开发机重复刷新从近百秒压至亚秒级。
-- **可选独立 MCP 内核**：不想装桌面端？直接通过 `undertone0809/tap/cublet-mcp` 仅装零 Electron 依赖的纯 Rust 单二进制，全部 16 个完整 MCP 工具（含应用卸载预览/执行）开箱即用，自带 `--install-skill`、`--print-config`、`--doctor` 与 `--set-disposition`。
-
+- **可选独立 MCP v2 内核**：不想装桌面端？直接通过 `undertone0809/tap/cublet-mcp` 仅装零 Electron 依赖的纯 Rust 单二进制，内置 4 个同步意图级 MCP v2 工具（`disk_inspect`、`disk_reclaim`、`app_uninstall`、`job_status`，同时保留 `--profile cleanup` 精简 2 工具模式）与内置精简 `cublet` Agent Skill（v3.1），自带 `--install-skill`、`--print-config`、`--doctor` 与 `--set-disposition`。
 - **Growth 增量对比**：对比同一范围的两次已保存扫描，直接定位近期暴涨的目录，而不只是看今天谁最大。
-- **安全本机 MCP 清理**：在 APFS 受控开发评测（6 组配对对比、同款 Codex 配置）中，对比 Agent 直接跑 Shell 循环，`cublet-cleaner` **空间回收用时约少 73%**、**总 token 少 58–66%**、**工作量 token 少 31–50%**；执行前需明确授权范围并保护活跃构建。
+- **安全本机 MCP 清理（覆盖 13 类开发缓存）**：复用热索引可在 871 万文件真实 Mac 主目录上约 **0.2–1.2 s** 完成体检、**1.8–4.4 s** 同步产出清理预览（端到端排查约 **35–50 s** 一次完成，裸 Shell 跑满 240 s 仍超时；在 1.2 万–12 万文件常规目录上受 LLM 单轮推理地板制约，仍将交互压至 1 次调用并较裸 Shell 省约 **40%–50% Token**），配原生 Darwin `libproc` 活跃构建守卫与显式范围授权。
 - **100% 本地分析**：零遥测。支持应用卸载关联残留审阅，并在清理回执中明确区分已删除分配空间与实际观测到的 APFS 可用空间。
 
 ![Cublet 原生开发版窗口中的磁盘占用矩形树图，使用模拟数据](https://cublet.cc/images/cublet-launch-banner.webp)
@@ -48,11 +47,13 @@ cublet-cleaner --doctor && cublet-cleaner --print-config codex --allow-cleanup
 
 ### 在你授权后，让 Agent 帮忙
 
-Cublet Cleaner 通过 **Model Context Protocol（MCP，模型上下文协议）** 提供本机工具。兼容客户端可以在授权位置内，以可用空间目标为任务，调用原生检查识别可重建的 Rust 构建产物与 Go 构建缓存。正在使用或无法确认安全的内容会受到保护；操作回执区分已删除的分配空间与实际观测到的可用空间。高级连接还提供扫描、历史、预览，以及应用搜索与经过审阅的卸载工具。
+Cublet Cleaner 通过 **Model Context Protocol（MCP，模型上下文协议）** 提供 **4 个同步意图级 MCP v2 工具**（`disk_inspect`、`disk_reclaim`、`app_uninstall`、`job_status`，同时保留 `--profile cleanup` 精简 2 工具模式）。在明确授权的目录范围内，`disk_reclaim` 原生覆盖 **13 类可重建开发缓存**：Rust `target/`、Go 构建缓存、Xcode `DerivedData`（永久保留 SwiftPM `SourcePackages/checkouts` 与 `SourcePackages/repositories`）、Homebrew、Cargo（`.cargo/registry/cache`）、npm、pnpm、yarn、bun、pip、uv、CocoaPods 与 Gradle。
+
+清理前基于 Darwin `libproc` 原生并行检测打开句柄、工作目录与内存映射文件，自动跳过活跃构建；严格不触碰微信、相册、`Docker.raw`、Cursor `state.vscdb` 与 Ollama/Hugging Face 模型权重等个人高危数据（仅在体检中只读提示）。同时复用热索引实现秒级盘体体检与清理预览（首次空缓存冷启动也会在数秒内先给出固定根目录盘点），并在操作回执中明确区分已删除分配空间与实际观测到的 APFS 可用空间。
 
 连接时，在桌面应用中打开 **AI 连接 → 连接说明**，将设置提示词复制给 Agent。使用当前安装版本提供的可执行文件与参数，由客户端通过 stdio 启动本机进程。应用中也可以查看清理历史。
 
-Cublet 同时内置官方 `cublet` Agent Skill（`skills/cublet/`）。当应用安装在 `/Applications/Cublet.app` 或 `~/Applications/Cublet.app` 时，启动和升级后会自动在 `~/.local/share/cublet/` 发布与当前版本匹配的 Skill 快照，并同步更新 `~/.agents/skills/cublet` 及已检测到的本机客户端 Skill 链接，不会覆盖用户自定义目录。也可以直接运行 `cublet-cleaner --skill` 查看当前安装版本内嵌的指南。
+Cublet 同时内置精简官方 `cublet` Agent Skill（v3.1，约 1.6 KB，位于 `skills/cublet/`）。当应用安装在 `/Applications/Cublet.app` 或 `~/Applications/Cublet.app` 时，启动和升级后会自动在 `~/.local/share/cublet/` 发布与当前版本匹配的 Skill 快照，并同步更新 `~/.agents/skills/cublet` 及已检测到的本机客户端 Skill 链接，不会覆盖用户自定义目录。也可以直接运行 `cublet-cleaner --skill` 查看当前安装版本内嵌的指南。
 
 建立连接不等于授权删除。执行前需要授权具体任务与准确范围。构建缓存回收会永久删除符合条件的产物，后续构建需要重新生成。如果设置选择了废纸篓，这些工具会报告清理模式冲突。应用卸载支持所选的永久删除或废纸篓模式，并要求明确授权具体项目。
 
@@ -85,7 +86,14 @@ APFS 克隆、快照与硬链接可能在删除后继续保留磁盘块。矩形
 
 ## 性能
 
-### 完整 Agent 清理任务
+### 真机 MCP v2 实测（v0.8.1）
+
+在 Apple M4 Pro（macOS 26.6.2，APFS）真实文件树与 871 万文件 Mac 主目录上的实测表现：
+
+- **引擎与热索引层**：热索引 `disk_inspect` 体检约 **0.2–1.2 s** 返回，`disk_reclaim(..., includeTriage=true)` 覆盖 13 类原生开发缓存的清理预览 **1.8–4.4 s** 同步就绪，空缓存冷启动约 **3.6 s** 即先给出固定根目录盘点，MCP v2 协议负载较 v0.7.2 压缩 **62×–490×**。
+- **端到端 Agent 体验**：在 871 万文件全盘只读排查上，裸 Shell 跑满 240 s 仍超时，Cublet 约 **35–50 s** 一次完成；在 1.2 万–12 万文件常规开发目录上，受 LLM 单轮推理地板（每轮约 10–15 s）制约，Cublet 仍将常规任务压至 **1 次 MCP 调用**、较裸 Shell 省约 **40%–50% Token**（较 v0.7.2 省 **4.8×–8.6×**），并提供活跃构建锁、SwiftPM 保留、废纸篓策略尊重与双轮应用卸载硬护栏。
+
+### 完整 Agent 清理任务（APFS 配对试测）
 
 在 APFS 上的受控开发评测中，相比同一 Agent 直接使用 Shell，Cublet MCP 的**空间回收用时约少 73%**，**总 token 少 58–66%**，**工作量 token 少 31–50%**。
 
@@ -153,7 +161,7 @@ Rust 文档组件提供应用包中附带的标准库许可证文件。本地应
 
 ## 参与贡献
 
-如果 Cublet 帮到了你，或希望支持更多构建缓存（如 Xcode DerivedData、`node_modules`、Docker 或 `uv`），欢迎点个 Star、[提交 Issue](https://github.com/Undertone0809/Cublet/issues/new/choose) 或在 [X (@zeewasd)](https://x.com/zeewasd) 直接交流反馈。
+如果 Cublet 帮到了你，或希望支持更多构建缓存（如 Bazel、Maven、Poetry 或 `sccache`），欢迎点个 Star、[提交 Issue](https://github.com/Undertone0809/Cublet/issues/new/choose) 或在 [X (@zeewasd)](https://x.com/zeewasd) 直接交流反馈。
 
 [CONTRIBUTING.md](CONTRIBUTING.md) 说明测试与问题反馈方式。安全漏洞请按照[私密报告说明](SECURITY.md)提交。Cublet 是独立项目。
 
