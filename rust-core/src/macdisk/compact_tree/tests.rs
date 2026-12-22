@@ -24,6 +24,38 @@ impl Drop for Fixture {
     }
 }
 
+#[test]
+fn directory_hint_limit_counts_only_utf8_matches_in_scope() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut tree = CompactTree::default();
+    let fixture = Fixture::new();
+    let meta = InventoryMeta::read(&fixture.0).unwrap();
+    let other = tree
+        .add_dir(Path::new("/Users/fixture-other"), &meta, ROOT)
+        .unwrap();
+    for n in 0..257 {
+        let repo = tree
+            .add_dir(Path::new(&format!("repo-{n}")), &meta, other)
+            .unwrap();
+        tree.add_dir(Path::new("target"), &meta, repo).unwrap();
+    }
+    let scope = Path::new("/Users/fixture");
+    let home = tree.add_dir(scope, &meta, ROOT).unwrap();
+    let invalid = tree
+        .add_dir(Path::new(OsStr::from_bytes(b"repo-\xff")), &meta, home)
+        .unwrap();
+    tree.add_dir(Path::new("target"), &meta, invalid).unwrap();
+    let project = tree.add_dir(Path::new("project"), &meta, home).unwrap();
+    tree.add_dir(Path::new("target"), &meta, project).unwrap();
+    for limit in [1, 256] {
+        assert_eq!(
+            directory_hints(&tree, scope, &["target"], 12, limit),
+            vec![(0, scope.join("project/target"))]
+        );
+    }
+}
+
 fn full(root: &Path) -> (Arc<Run>, CompactTree, Cache) {
     let run = fixture_run(root);
     let roots = vec![root.to_owned()];

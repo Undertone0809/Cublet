@@ -766,6 +766,44 @@ pub(crate) fn now_ms() -> u64 {
         .as_millis()
         .min(u64::MAX as u128) as u64
 }
+pub(crate) fn full_disk_access(home: &Path) -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let probe = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK)
+            .open(home.join("Library/Application Support/com.apple.TCC/TCC.db"));
+        match probe {
+            Ok(f) if f.metadata().is_ok_and(|m| m.is_file()) => "available",
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => "denied",
+            _ => "unknown",
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = home;
+        "unknown"
+    }
+}
+
+// Home can be covered by either an exact or a Mac-wide scan. Apply the
+// caller's eligibility checks before falling back to the broader index.
+pub(crate) fn lookup_index<T>(
+    path: Option<&str>,
+    home: &Path,
+    protected: bool,
+    mut lookup: impl FnMut(Option<String>, bool) -> Option<T>,
+) -> Option<T> {
+    lookup(path.map(str::to_owned), protected).or_else(|| {
+        if path.map(Path::new) == Some(home) {
+            lookup(None, protected)
+        } else {
+            None
+        }
+    })
+}
+
 pub(crate) fn reusable(scan: &DiskScan) -> bool {
     scan.status == "complete" && !matches!(scan.freshness.as_str(), "partial" | "updating")
 }

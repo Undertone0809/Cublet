@@ -42,11 +42,58 @@ thread_local! {
     static TEST_GUARD_INTERVAL: std::cell::Cell<Duration> = const { std::cell::Cell::new(GUARD_INTERVAL) };
 }
 
+#[cfg(all(test, target_os = "macos"))]
+thread_local! {
+    static CANCEL_ON_SCAN: std::cell::Cell<Option<Arc<AtomicBool>>> = const { std::cell::Cell::new(None) };
+    static OPEN_PATH_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(target_os = "macos")]
+fn scan_open_paths(roots: &[CString], dev: u64) -> (u64, i32) {
+    unsafe extern "C" {
+        fn cublet_darwin_open_paths(
+            roots: *const *const libc::c_char,
+            count: usize,
+            dev: u32,
+            found: *mut u64,
+        ) -> libc::c_int;
+    }
+    let paths: Vec<_> = roots.iter().map(|p| p.as_ptr()).collect();
+    let mut found = 0;
+    #[cfg(test)]
+    {
+        OPEN_PATH_SCANS.set(OPEN_PATH_SCANS.get() + 1);
+        if let Some(flag) = CANCEL_ON_SCAN.take() {
+            flag.store(true, Ordering::Release);
+        }
+    }
+    // SAFETY: all NUL-terminated strings and the pointer array live through
+    // the synchronous call, which joins its workers before writing found.
+    let result =
+        unsafe { cublet_darwin_open_paths(paths.as_ptr(), paths.len(), dev as u32, &mut found) };
+    (found, result)
+}
+
+#[cfg(target_os = "macos")]
+fn open_path_result(active: bool, result: i32) -> Result<(), GuardFailure> {
+    if active {
+        Err(GuardFailure {
+            disposition: GuardDisposition::ObservedActive,
+            message: "Live process has an open path in the selected cache; retained".into(),
+        })
+    } else if result != 0 {
+        Err(format!(
+            "Open-path inspection failed; retained: {}",
+            std::io::Error::from_raw_os_error(-result)
+        )
+        .into())
+    } else {
+        Ok(())
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn check_open_paths(root: &Path) -> Result<(), GuardFailure> {
-    unsafe extern "C" {
-        fn cublet_darwin_open_path(root: *const libc::c_char, dev: u32) -> libc::c_int;
-    }
     let root = root
         .canonicalize()
         .map_err(|e| format!("Open-path root unavailable; retained: {e}"))?;
@@ -55,19 +102,8 @@ fn check_open_paths(root: &Path) -> Result<(), GuardFailure> {
         .map_err(|e| format!("Open-path device unavailable; retained: {e}"))?
         .dev();
     let root = CString::new(root.as_os_str().as_bytes()).map_err(|_| "Invalid cache path")?;
-    // SAFETY: the canonical NUL-terminated path lives throughout this synchronous call.
-    match unsafe { cublet_darwin_open_path(root.as_ptr(), dev as u32) } {
-        0 => Ok(()),
-        1 => Err(GuardFailure {
-            disposition: GuardDisposition::ObservedActive,
-            message: "Live process has an open path in the selected cache; retained".into(),
-        }),
-        code => Err(format!(
-            "Open-path inspection failed; retained: {}",
-            std::io::Error::from_raw_os_error(-code)
-        )
-        .into()),
-    }
+    let (found, result) = scan_open_paths(&[root], dev);
+    open_path_result(found == 1, result)
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -574,13 +610,15 @@ fn stat_is_placeholder(stat: &libc::stat) -> bool {
 }
 
 fn validate_standalone_go_cache(cache: &Path) -> Result<(), String> {
+    // Allow recovery directories alongside all 256 shards and Go's own metadata.
+    const ROOT_ENTRY_LIMIT: usize = 512;
     let (_, handle) = safe_root(cache)?;
     let device = handle.metadata().map_err(|e| e.to_string())?.dev();
     let mut trim = false;
     let mut readme = false;
     let mut shards = 0;
     for (index, entry) in fs::read_dir(cache).map_err(|e| e.to_string())?.enumerate() {
-        if index >= 260 {
+        if index >= ROOT_ENTRY_LIMIT {
             return Err("Standalone Go cache root entry budget exceeded".into());
         }
         let name = entry.map_err(|e| e.to_string())?.file_name();
@@ -610,7 +648,7 @@ fn validate_standalone_go_cache(cache: &Path) -> Result<(), String> {
                 if name
                     .strip_prefix(".msm-cleanup-")
                     .is_some_and(|id| go_hex(id, 32)) => {}
-            (name, libc::S_IFDIR) if go_hex(name, 2) => shards += 1,
+            (name, libc::S_IFDIR) if shards < 256 && go_hex(name, 2) => shards += 1,
             _ => return Err("Unrecognized entry in standalone Go cache root; retained".into()),
         }
     }
@@ -1492,6 +1530,14 @@ impl AgentCleanup {
         kind: &str,
         root: &Path,
     ) -> Result<process_refs::Observation, GuardFailure> {
+        self.process_check_with(kind, root, || check_open_paths(root))
+    }
+    fn process_check_with(
+        &self,
+        kind: &str,
+        root: &Path,
+        open_paths: impl FnOnce() -> Result<(), GuardFailure>,
+    ) -> Result<process_refs::Observation, GuardFailure> {
         #[cfg(test)]
         if let Some(result) = self
             .inner
@@ -1504,7 +1550,7 @@ impl AgentCleanup {
                 .map(|_| process_refs::Observation::default())
                 .map_err(GuardFailure::from);
         }
-        check_open_paths(root)?;
+        open_paths()?;
         let ps = bounded_output(
             ps_command()?.args(["-axww", "-o", "pid=,uid=,ruid=,svuid=,ucomm=,command="]),
             Duration::from_secs(3),
@@ -2400,6 +2446,41 @@ mod tests {
         assert!(result["error"].as_str().unwrap().contains("lsof"));
         assert!(file.exists());
     }
+    #[test]
+    fn standalone_go_full_shard_layout_preserves_recovery_directories() {
+        let f = Fixture::new();
+        let cache = f.root.join("Library/Caches/go-build");
+        fs::create_dir_all(cache.join("fuzz")).unwrap();
+        for shard in 0..=255 {
+            fs::create_dir(cache.join(format!("{shard:02x}"))).unwrap();
+        }
+        fs::write(
+            cache.join("README"),
+            b"This directory holds cached build artifacts from the Go build system.\n",
+        )
+        .unwrap();
+        fs::write(cache.join("trim.txt"), b"1700000000").unwrap();
+        let recovery = [1, 2, 3].map(|id| cache.join(format!(".msm-cleanup-{id:032x}")));
+        for dir in &recovery {
+            fs::create_dir(dir).unwrap();
+            fs::write(dir.join("keep"), b"recovery").unwrap();
+        }
+        let artifact = cache.join("ff").join(format!("{}-d", "f".repeat(64)));
+        fs::write(&artifact, b"artifact").unwrap();
+        validate_standalone_go_cache(&cache).unwrap();
+        let service = f.service(true);
+        let plan = preview(&service, &cache, "go_build_cache");
+        assert_eq!(plan["plannedFiles"], 1, "{plan}");
+        let result = execute(&service, &plan);
+        assert_eq!(result["deletedFiles"], 1, "{result}");
+        assert!(!artifact.exists());
+        for dir in recovery {
+            assert_eq!(fs::read(dir.join("keep")).unwrap(), b"recovery");
+        }
+        fs::create_dir(cache.join(".msm-cleanup-invalid")).unwrap();
+        assert!(validate_standalone_go_cache(&cache).is_err());
+    }
+
     #[test]
     fn standalone_go_preview_and_execution_require_go_layout_and_recheck_new_sources() {
         let f = Fixture::new();

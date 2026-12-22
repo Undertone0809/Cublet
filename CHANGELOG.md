@@ -1,5 +1,19 @@
 # Cublet changelog
 
+## 0.8.1 · 2026-12-22
+
+- **Fix real-host `disk_reclaim` blockers (`go-build`, Xcode `DerivedData`, `includeTriage` timeout & Home discovery)**:
+  - Raise the standalone `~/Library/Caches/go-build` root entry budget from 260 to 512 (while preserving the strict allowlist and `<= 256` hex-shard check) so real Go caches containing Cublet's `.msm-cleanup-*` staging dirs no longer fail with 0 B reclaimed.
+  - Permanently retain SwiftPM `SourcePackages/checkouts` and `SourcePackages/repositories` inside Xcode `DerivedData` while safely cleaning `Build/`, `Index.noindex/`, `Logs/`, `ModuleCache.noindex/`, `SourcePackages/artifacts/`, and healthy sibling projects, transparently listing all retained subtrees in preview and execute receipts.
+  - Reuse fresh warm indexes in `disk_reclaim(..., includeTriage: true)` instead of forcing `refresh: true`, add Home-wide compatible warm-index discovery hints with developer-directory priority, and batch Darwin `libproc` process checks across 4 parallel read-only preview workers. On an 8.71M-file Mac Home (Apple M4 Pro, macOS 26.6.2, APFS), combined Home triage + reclaim preview drops from a 15 s polling timeout (3.24 GB found in 0.8.0) to **1.8–4.4 s synchronous `ready`** uncovering **24.6–29.9 GB** of safe developer caches.
+- **Warm-cache L2/L3 visibility & instant cold-start inventory fallback**:
+  - Run the 9 known L3/AI probes (WeChat, `Docker.raw`, Hugging Face, Ollama, Cursor `state.vscdb`, Photos, etc.) and bounded `Downloads/*.{dmg,pkg,xip}` enumeration on the warm-cache `disk_inspect` path, sort candidates descending by physical size, filter `<10 MiB` embedded `.app/` sub-plugin noise, and clear stale sparse-file entries when live metadata shows a file is no longer sparse (~189 ms warm Home triage).
+  - Attach instant fixed L1/L2/L3 inventory and `coldStart: true` on the first `state: "running"` response during uncached cold starts so standalone `cublet-mcp` users get immediate actionable storage guidance within seconds while the full background scan finishes.
+- **Slim `cublet` Agent Skill v3.1 (15 lines / 1.6 KB) & MCP instruction single source of truth**:
+  - Consolidate protocol parameter rules (including default warm triage and no-shell-recheck guidance) into MCP `initialize.instructions`, fix the `refresh` default in `references/mcp-tools.md`, and trim `SKILL.md` by 59% (3,898 B → 1,591 B), cutting `R4` growth-attribution median tokens by 41% vs v0.8.0 (`84.8k → 50.3k` across N=3 trials, median 0 extra shell commands).
+
+Available for Apple Silicon and Intel Macs running macOS 13 or later (both Desktop App and standalone MCP kernel).
+
 ## 0.8.0 · 2026-12-22
 
 - **MCP v2: 4-tool intent-compiled synchronous protocol**: Replace the 16-tool asynchronous polling surface with 4 intent-level tools (`disk_inspect`, `disk_reclaim`, `app_uninstall`, `job_status`) under `--mcp [--allow-cleanup]` (and 2 tools under `--profile cleanup`). Inline synchronous waits (`waitMs` default 15 s, max 60 s, non-blocking `0` still supported), removal of duplicate `structuredContent` serialization, and compact relative-path payloads shrink `tools/list` schema overhead by 66% (10,108 B → 3,479 B) and cut real-world MCP wire payloads by 62×–490×.

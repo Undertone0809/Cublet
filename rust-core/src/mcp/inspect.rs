@@ -2,7 +2,7 @@
 //! presentation while a native scan (or its final triage) is outstanding.
 mod boundaries;
 use crate::{
-    agent_scan::{overlap_key, paths_overlap, AgentScanSession},
+    agent_scan::{full_disk_access, overlap_key, paths_overlap, AgentScanSession},
     macdisk,
 };
 use serde_json::{json, Value};
@@ -31,6 +31,7 @@ struct Presentation {
     binding: Arc<Binding>,
     roots: OnceLock<Vec<String>>,
     cancelled: AtomicBool,
+    quick: OnceLock<QuickInventory>,
     progress: Mutex<Value>,
     result: OnceLock<ResultValue>,
 }
@@ -256,19 +257,12 @@ fn wait(args: &Value) -> Instant {
     Instant::now() + Duration::from_millis(args["waitMs"].as_u64().unwrap_or(15000).min(60000))
 }
 fn cached(path: Option<&str>, allow: bool, home: &Path) -> Option<macdisk::DiskScan> {
-    let lookup = |p| {
-        macdisk::get_cached_disk_scan(p, allow, None)
+    crate::agent_scan::lookup_index(path, home, allow, |p, protected| {
+        macdisk::get_cached_disk_scan(p, protected, None)
             .ok()
             .flatten()
             .filter(crate::agent_scan::reusable)
             .filter(fresh)
-    };
-    lookup(path.map(str::to_owned)).or_else(|| {
-        if path.map(Path::new) == Some(home) {
-            lookup(None)
-        } else {
-            None
-        }
     })
 }
 
@@ -328,6 +322,7 @@ pub(super) fn start_inspection(args: &Value, enabled: bool, report_progress: boo
         binding,
         roots: OnceLock::new(),
         cancelled: AtomicBool::new(args["cancel"] == true),
+        quick: OnceLock::new(),
         result: OnceLock::new(),
     });
     {
@@ -508,7 +503,7 @@ fn receive(task: &Presentation, deadline: Instant, args: &Value) -> ResultValue 
     Ok(value)
 }
 
-fn running(id: &str, args: &Value) -> ResultValue {
+fn running(id: &str, args: &Value, task: &Presentation) -> ResultValue {
     let limit = args["limit"].as_u64().unwrap_or(15).min(50) as usize;
     let job = scans().poll(id, 0, limit)?;
     if job["invalidated"] == true {
@@ -551,6 +546,8 @@ fn running(id: &str, args: &Value) -> ResultValue {
         &home,
         scope.is_some(),
         args,
+        allow,
+        &task.quick,
     )?;
     Ok(result)
 }
@@ -562,16 +559,24 @@ fn progress_fields(
     home: &Path,
     scoped: bool,
     args: &Value,
+    allow: bool,
+    quick: &OnceLock<QuickInventory>,
 ) -> Result<(), String> {
-    if let Some(scan) = snapshot {
-        let freshness = if crate::agent_scan::reusable(scan) {
-            "historical"
-        } else {
-            "partial"
-        };
-        snapshot_fields(result, scan, root, scoped, args, freshness);
-        compact_paths(result, root);
+    let cold = !snapshot.is_some_and(crate::agent_scan::reusable);
+    let inventory = cold.then(|| quick.get_or_init(|| QuickInventory::collect(root, allow)));
+    if cold {
+        result["coldStart"] = json!(true);
+        result["coldStartNote"] = json!("No warm Cublet index yet; full scan continues in background. Fixed L1/L2/L3 candidates below are available immediately.");
     }
+    if let Some(scan) = snapshot {
+        let freshness = if cold { "partial" } else { "historical" };
+        snapshot_fields(
+            result, scan, root, scoped, args, freshness, allow, inventory,
+        );
+    } else if let Some(inventory) = inventory {
+        inventory.write(result, root, Hints::default(), Vec::new());
+    }
+    compact_paths(result, root);
     system_info(result, root, home)
 }
 
@@ -600,7 +605,7 @@ fn finish(
             }
             _ => {
                 if report_progress && Instant::now() >= next_progress {
-                    if let Ok(progress) = running(id, args) {
+                    if let Ok(progress) = running(id, args, task) {
                         *task.progress.lock().map_err(|_| "Progress unavailable")? = progress;
                     }
                     next_progress = Instant::now() + Duration::from_secs(1);
@@ -637,6 +642,8 @@ fn finish(
             job["path"].is_string(),
             args,
             "cached",
+            job["allowProtected"] == true,
+            None,
         );
         system_info(&mut result, path, &home)?;
         if args["mode"] == "growth" || args.get("baselineId").is_some() {
@@ -770,6 +777,8 @@ fn snapshot_fields(
     scoped: bool,
     args: &Value,
     freshness: &str,
+    allow: bool,
+    quick: Option<&QuickInventory>,
 ) {
     let limit = args["limit"].as_u64().unwrap_or(15).min(50) as usize;
     let offset = args["offset"].as_u64().unwrap_or(0) as usize;
@@ -822,7 +831,7 @@ fn snapshot_fields(
             continue;
         }
         hints.observe(p, e.allocated_bytes, e.logical_bytes, e.kind == "file");
-        if e.kind != "file" && e.allocated_bytes > 0 && native.len() < max_native {
+        if e.kind != "file" && e.allocated_bytes > 0 {
             if let Some(provider) = crate::agent_cleanup::cache_kind(p) {
                 if !native.iter().any(|row| row["p"] == e.path) {
                     native.push(json!({"provider":provider,"p":p,"alloc":e.allocated_bytes,"activity":"unchecked","activityChecked":false}));
@@ -839,7 +848,39 @@ fn snapshot_fields(
                 .insert(issue.path.clone().into(), issue.message.clone());
         }
     }
-    hints.write(result, path, |_| None, Value::Array(native));
+    rank_native(&mut native);
+    native.truncate(max_native);
+    if let Some(quick) = quick {
+        for (p, size) in quick
+            .dirs
+            .iter()
+            .zip(macdisk::cached_allocations(scan, &quick.dirs))
+        {
+            if let Some(n) = size {
+                hints.observe(p, n, n, false);
+            }
+        }
+        quick.write(result, path, hints, native);
+    } else {
+        let mut dirs = Vec::new();
+        for (p, meta) in probes(path, allow) {
+            if meta.is_dir() {
+                dirs.push(p);
+            } else {
+                hints.observe(&p, meta.blocks().saturating_mul(512), meta.len(), true);
+            }
+        }
+        let sizes = macdisk::cached_allocations(scan, &dirs);
+        for (p, alloc) in dirs.into_iter().zip(sizes) {
+            if alloc.is_none() {
+                hints.pending.push(p.clone());
+            }
+            let size = alloc.unwrap_or_default();
+            hints.observe(&p, size, size, false);
+        }
+        hints.installers(path, allow, Instant::now() + WARM_INSTALLER_BUDGET);
+        hints.write(result, path, |_| None, Value::Array(native));
+    }
 }
 
 // Only compact wire-format row paths. Volume metadata and diagnostic text
@@ -940,26 +981,6 @@ fn volume(p: &Path) -> ResultValue {
         json!({"path":p,"totalBytes":total,"availableBytes":available,"usedBytes":total.saturating_sub(available)}),
     )
 }
-fn full_disk_access(home: &Path) -> &'static str {
-    #[cfg(target_os = "macos")]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        let probe = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK)
-            .open(home.join("Library/Application Support/com.apple.TCC/TCC.db"));
-        match probe {
-            Ok(f) if f.metadata().is_ok_and(|m| m.is_file()) => "available",
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => "denied",
-            _ => "unknown",
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = home;
-        "unknown"
-    }
-}
 fn system_info(result: &mut Value, path: &Path, home: &Path) -> Result<(), String> {
     result["volume"] = volume(path)?;
     result["fullDiskAccess"] = json!(if path == home || path == Path::new("/") {
@@ -1005,8 +1026,180 @@ fn row(p: &Path, alloc: u64, log: u64, files: u64, kind: &str) -> Value {
     }
     entry
 }
+const KNOWN_PROBES: [&str; 9] = [
+    "Library/Developer/Xcode/Archives",
+    "Library/Developer/CoreSimulator",
+    "Library/Containers",
+    "Library/Containers/com.tencent.xinWeChat",
+    "Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw",
+    "Library/Application Support/Cursor/User/globalStorage/state.vscdb",
+    "Pictures/Photos Library.photoslibrary",
+    ".ollama/models/blobs",
+    ".cache/huggingface/hub",
+];
+
+fn permitted(p: &Path, allow: bool, dev: u64) -> Option<fs::Metadata> {
+    if (!allow && macdisk::protected_path(p)) || macdisk::excluded(p) {
+        return None;
+    }
+    fs::symlink_metadata(p)
+        .ok()
+        .filter(|m| !m.is_symlink() && !macdisk::placeholder(m) && m.dev() == dev)
+}
+
+// Check each ancestor before descending into a fixed path.
+fn probe(root: &Path, path: &Path, allow: bool, dev: u64) -> Option<fs::Metadata> {
+    let mut p = root.to_owned();
+    let mut meta = None;
+    for part in path.strip_prefix(root).ok()? {
+        p.push(part);
+        meta = Some(permitted(&p, allow, dev)?);
+    }
+    meta.filter(|m| m.is_file() || m.is_dir())
+}
+
+fn probes(root: &Path, allow: bool) -> impl Iterator<Item = (PathBuf, fs::Metadata)> + '_ {
+    let dev = fs::metadata(root).ok().map(|m| m.dev());
+    KNOWN_PROBES.into_iter().filter_map(move |rel| {
+        let p = root.join(rel);
+        let m = probe(root, &p, allow, dev?)?;
+        Some((p, m))
+    })
+}
+
+fn rank_native(rows: &mut [Value]) {
+    rows.sort_by(|a, b| {
+        b["alloc"]
+            .as_u64()
+            .cmp(&a["alloc"].as_u64())
+            .then_with(|| a["p"].as_str().cmp(&b["p"].as_str()))
+    });
+}
+
+fn quick_size(path: &Path, allow: bool, dev: u64, deadline: Instant) -> (u64, bool) {
+    let end = deadline.min(Instant::now() + Duration::from_millis(45));
+    let mut size = 0u64;
+    let mut stack = vec![path.to_owned()];
+    let mut remaining = 10000;
+    let mut incomplete = false;
+    while let Some(dir) = stack.pop() {
+        if Instant::now() >= end {
+            return (size, true);
+        }
+        let Ok(children) = fs::read_dir(dir) else {
+            incomplete = true;
+            continue;
+        };
+        for entry in children {
+            if remaining == 0 || Instant::now() >= end {
+                return (size, true);
+            }
+            remaining -= 1;
+            let Ok(entry) = entry else {
+                incomplete = true;
+                continue;
+            };
+            let p = entry.path();
+            let Some(m) = permitted(&p, allow, dev) else {
+                incomplete = true;
+                continue;
+            };
+            if m.is_dir() {
+                stack.push(p);
+            } else if m.is_file() {
+                size = size.saturating_add(m.blocks().saturating_mul(512));
+            }
+        }
+    }
+    (size, incomplete)
+}
+
+#[derive(Default)]
+struct QuickInventory {
+    hints: Hints,
+    native: Vec<Value>,
+    dirs: Vec<PathBuf>,
+}
+impl QuickInventory {
+    fn collect(root: &Path, allow: bool) -> Self {
+        let mut out = Self::default();
+        let deadline = Instant::now() + Duration::from_millis(1100);
+        let Ok(meta) = fs::metadata(root) else {
+            return out;
+        };
+        let dev = meta.dev();
+        out.hints
+            .installers(root, allow, Instant::now() + Duration::from_millis(100));
+        for p in crate::agent_cleanup::fixed_cache_paths(root) {
+            let Some(provider) = crate::agent_cleanup::cache_kind(&p) else {
+                continue;
+            };
+            if !probe(root, &p, allow, dev).is_some_and(|m| m.is_dir()) {
+                continue;
+            }
+            let (alloc, estimated) = quick_size(&p, allow, dev, deadline);
+            out.native.push(json!({"provider":provider,"p":p,"alloc":alloc,"estimated":estimated,"activityChecked":false}));
+        }
+        for (p, m) in probes(root, allow) {
+            if m.is_file() {
+                out.hints
+                    .observe(&p, m.blocks().saturating_mul(512), m.len(), true);
+            } else {
+                out.dirs.push(p.clone());
+                let (size, pending) = quick_size(&p, allow, dev, deadline);
+                out.hints.observe(&p, size, size, false);
+                if pending {
+                    out.hints.pending.push(p);
+                }
+            }
+        }
+        out
+    }
+
+    fn write(&self, result: &mut Value, root: &Path, mut hints: Hints, mut native: Vec<Value>) {
+        for row in &self.native {
+            if let Some(old) = native.iter_mut().find(|v| v["p"] == row["p"]) {
+                if old["alloc"].as_u64() < row["alloc"].as_u64() {
+                    *old = row.clone();
+                }
+            } else {
+                native.push(row.clone());
+            }
+        }
+        rank_native(&mut native);
+        for (dest, src) in [
+            (&mut hints.protected, &self.hints.protected),
+            (&mut hints.review, &self.hints.review),
+            (&mut hints.manual, &self.hints.manual),
+        ] {
+            for (p, &n) in src {
+                let value = dest.entry(p.clone()).or_default();
+                *value = (*value).max(n);
+            }
+        }
+        hints.sparse.extend(self.hints.sparse.clone());
+        hints.pending = self.hints.pending.clone();
+        hints.installers_truncated |= self.hints.installers_truncated;
+        hints.write(result, root, |_| None, Value::Array(native));
+    }
+}
+
+fn installer(p: &Path) -> bool {
+    p.extension().is_some_and(|s| {
+        matches!(
+            s.to_string_lossy().to_ascii_lowercase().as_str(),
+            "dmg" | "pkg" | "xip"
+        )
+    })
+}
+
+const INSTALLER_ENTRY_LIMIT: usize = 2_048;
+const WARM_INSTALLER_BUDGET: Duration = Duration::from_millis(120);
+
 #[derive(Default)]
 struct Hints {
+    installers_truncated: bool,
+    pending: Vec<PathBuf>,
     errors: BTreeMap<PathBuf, String>,
     sparse: BTreeMap<PathBuf, (u64, u64)>,
     manual: BTreeMap<PathBuf, u64>,
@@ -1016,22 +1209,19 @@ struct Hints {
 impl Hints {
     fn observe(&mut self, p: &Path, alloc: u64, log: u64, file: bool) {
         let name = p.file_name().and_then(|s| s.to_str()).unwrap_or_default();
-        if file && sparse(alloc, log) {
-            self.sparse.insert(p.into(), (alloc, log));
+        if file {
+            if sparse(alloc, log) {
+                self.sparse.insert(p.into(), (alloc, log));
+            } else {
+                self.sparse.remove(p);
+            }
         }
         if matches!(name, "node_modules" | ".venv" | "CoreSimulator")
             || (name.starts_with("claude-") && p.parent() == Some(Path::new("/private/tmp")))
         {
             self.manual.entry(p.into()).or_insert(alloc);
         }
-        if file
-            && p.extension().is_some_and(|s| {
-                matches!(
-                    s.to_string_lossy().to_ascii_lowercase().as_str(),
-                    "dmg" | "pkg" | "xip"
-                )
-            })
-        {
+        if file && installer(p) {
             self.review.insert(p.into(), alloc);
         }
         if p.ends_with("Xcode/Archives")
@@ -1044,9 +1234,51 @@ impl Hints {
             || name.ends_with(".photoslibrary")
             || (name == "state.vscdb" && p.iter().any(|s| s == "Cursor"))
         {
-            self.protected.entry(p.into()).or_insert(alloc);
+            if file {
+                self.protected.insert(p.into(), alloc);
+            } else {
+                self.protected.entry(p.into()).or_insert(alloc);
+            }
         }
     }
+    fn installers(&mut self, root: &Path, allow: bool, deadline: Instant) {
+        let Ok(meta) = fs::metadata(root) else { return };
+        // Share one budget across both directories. Count every entry, including
+        // non-installers and errors, before performing any per-file probes.
+        let mut remaining = INSTALLER_ENTRY_LIMIT;
+        for dir in [root.to_owned(), root.join("Downloads")] {
+            if Instant::now() >= deadline {
+                self.installers_truncated = true;
+                return;
+            }
+            if dir != root && !permitted(&dir, allow, meta.dev()).is_some_and(|m| m.is_dir()) {
+                continue;
+            }
+            let Ok(mut entries) = fs::read_dir(dir) else {
+                self.installers_truncated = true;
+                continue;
+            };
+            loop {
+                if remaining == 0 || Instant::now() >= deadline {
+                    self.installers_truncated = true;
+                    return;
+                }
+                let Some(entry) = entries.next() else { break };
+                remaining -= 1;
+                let Ok(entry) = entry else {
+                    self.installers_truncated = true;
+                    continue;
+                };
+                let p = entry.path();
+                if p.to_str().is_some() && installer(&p) {
+                    if let Some(m) = permitted(&p, allow, meta.dev()).filter(|m| m.is_file()) {
+                        self.observe(&p, m.blocks().saturating_mul(512), m.len(), true);
+                    }
+                }
+            }
+        }
+    }
+
     fn shallow(&mut self, path: &Path, allow: bool, dev: u64, depth: u8) {
         let children = match fs::read_dir(path) {
             Ok(children) => children,
@@ -1118,36 +1350,8 @@ impl Hints {
         };
         // Probe only recognized locations. The scan's top rows are intentionally
         // bounded and can omit smaller stores, including nested databases.
-        let dev = fs::metadata(path).ok().map(|m| m.dev());
-        for rel in [
-            "Library/Developer/Xcode/Archives",
-            "Library/Developer/CoreSimulator",
-            "Library/Containers",
-            "Library/Containers/com.tencent.xinWeChat",
-            "Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw",
-            "Library/Application Support/Cursor/User/globalStorage/state.vscdb",
-            "Pictures/Photos Library.photoslibrary",
-            ".ollama/models/blobs",
-            ".cache/huggingface/hub",
-        ] {
-            let mut p = path.to_owned();
-            let mut meta = None;
-            for part in Path::new(rel) {
-                p.push(part);
-                if (!allow && macdisk::protected_path(&p)) || macdisk::excluded(&p) {
-                    meta = None;
-                    break;
-                }
-                meta = fs::symlink_metadata(&p).ok().filter(|m| {
-                    !m.is_symlink() && !macdisk::placeholder(m) && Some(m.dev()) == dev
-                });
-                if meta.is_none() {
-                    break;
-                }
-            }
-            if let Some(m) = meta {
-                self.observe(&p, m.blocks().saturating_mul(512), m.len(), m.is_file())
-            }
+        for (p, m) in probes(path, allow) {
+            self.observe(&p, m.blocks().saturating_mul(512), m.len(), m.is_file());
         }
         if path == home {
             if let Ok(entries) = fs::read_dir("/private/tmp") {
@@ -1217,16 +1421,65 @@ impl Hints {
         {
             manual.push(json!({"p":p,"alloc":allocation(&p).unwrap_or(a),"action":if p.ends_with("CoreSimulator"){"xcrun simctl delete unavailable"}else{"Verify inactive session first"}}))
         }
-        let review: Vec<_> = self
+        if self.installers_truncated {
+            result["l2ReviewTruncated"] = json!(true);
+        }
+        let mut review: Vec<_> = self
             .review
             .into_iter()
             .filter(|(p, _)| {
                 p.parent() == Some(path) || p.parent() == Some(path.join("Downloads").as_path())
             })
+            .collect();
+        review.sort_by_key(|(_, a)| std::cmp::Reverse(*a));
+        let review: Vec<_> = review
+            .into_iter()
             .take(10)
             .map(|(p, a)| json!({"p":p,"alloc":a,"rule":"Verify redundancy before deleting"}))
             .collect();
-        let protected:Vec<_>=self.protected.into_iter().take(16).map(|(p,a)|json!({"p":p,"alloc":allocation(&p).unwrap_or(a),"rule":"DO NOT raw rm -rf; manage in the owning app."})).collect();
+        let mut protected: Vec<_> = self
+            .protected
+            .into_iter()
+            .filter_map(|(p, a)| {
+                let size = allocation(&p).unwrap_or(a);
+                let known = p
+                    .strip_prefix(path)
+                    .is_ok_and(|rel| KNOWN_PROBES.iter().any(|known| rel == Path::new(known)));
+                if !known && size < 10 * 1024 * 1024 {
+                    let text = p.to_string_lossy();
+                    if size == 0
+                        || [".app/", "/PlugIns/", "/Extensions/"]
+                            .iter()
+                            .any(|part| text.contains(part))
+                    {
+                        return None;
+                    }
+                }
+                Some((known, size, p))
+            })
+            .collect();
+        // Reserve space for recognized roots even while their sizes are pending.
+        // Stable sorting keeps BTreeMap path order for ties within each group.
+        protected.sort_by_key(|(known, size, _)| std::cmp::Reverse((*known, *size)));
+        let mut protected: Vec<_> = protected
+            .into_iter()
+            .take(16)
+            .map(|(_, size, p)| {
+                json!({
+                    "p": p,
+                    "alloc": size,
+                    "rule": "DO NOT raw rm -rf; manage in the owning app."
+                })
+            })
+            .collect();
+        for row in protected.iter_mut().chain(&mut manual) {
+            if row["p"]
+                .as_str()
+                .is_some_and(|p| self.pending.iter().any(|q| q == Path::new(p)))
+            {
+                row["sizePending"] = json!(true);
+            }
+        }
         result["candidates"] =
             json!({"l1Native":native,"l1Manual":manual,"l2Review":review,"l3Protected":protected});
     }
@@ -1406,6 +1659,7 @@ mod tests {
             roots: OnceLock::new(),
             cancelled: AtomicBool::new(false),
             progress: Mutex::new(json!({})),
+            quick: OnceLock::new(),
             result: OnceLock::new(),
         })
     }
@@ -1526,6 +1780,345 @@ mod tests {
     }
 
     #[test]
+    fn warm_probes_rank_indexed_directories_live_files_and_installers() {
+        let root = fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("cublet-warm-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let mut scan = snapshot(50_000, 1);
+        let wechat = root.join(KNOWN_PROBES[3]);
+        let hub = root.join(".cache/huggingface/hub");
+        for (p, n) in [(&wechat, 100_000_000), (&hub, 500_000)] {
+            fs::create_dir_all(p).unwrap();
+            scan.treemap_entries.push(macdisk::DiskEntry {
+                path: p.to_str().unwrap().into(),
+                name: "fixture".into(),
+                parent_path: p.parent().unwrap().to_str().unwrap().into(),
+                kind: "directory".into(),
+                allocated_bytes: n,
+                logical_bytes: n,
+                file_count: 1,
+                directory_count: 0,
+                complete: true,
+            });
+        }
+        for (rel, n) in [
+            (KNOWN_PROBES[4], 42),
+            ("WeChatZero", 0),
+            ("Tool.app/Contents/WeChatPayCLI.app", 5 * 1024 * 1024),
+            ("PlugIns/WeChat", 90),
+        ] {
+            let mut item = scan.treemap_entries[0].clone();
+            item.path = root.join(rel).to_str().unwrap().into();
+            item.allocated_bytes = n;
+            scan.entries.push(item);
+        }
+        let docker = root.join(KNOWN_PROBES[4]);
+        for (p, n) in [
+            (&docker, 1_048_576),
+            (&root.join("Downloads/z.dmg"), 131072),
+            (&root.join("a.xip"), 4096),
+        ] {
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, vec![1; n]).unwrap();
+        }
+        let bytes = fs::metadata(&docker).unwrap().blocks() * 512;
+        for freshness in ["cached", "historical"] {
+            let mut result = json!({});
+            snapshot_fields(
+                &mut result,
+                &scan,
+                &root,
+                true,
+                &json!({}),
+                freshness,
+                true,
+                None,
+            );
+            let c = &result["candidates"];
+            assert_eq!(c["l3Protected"].as_array().unwrap().len(), 4, "{c}");
+            assert_eq!(
+                c["l3Protected"][3]["p"],
+                json!(root.join("Library/Containers"))
+            );
+            assert_eq!(c["l3Protected"][3]["sizePending"], true);
+            assert_eq!(c["l3Protected"][0]["p"], json!(wechat));
+            assert_eq!(c["l3Protected"][1]["alloc"], bytes);
+            assert_eq!(c["l3Protected"][2]["p"], json!(hub));
+            assert_eq!(c["l2Review"][0]["p"], json!(root.join("Downloads/z.dmg")));
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn live_docker_probe_clears_cached_sparsity_and_refreshes_allocation() {
+        use std::io::Write;
+
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("cublet-sparse-docker-{}", std::process::id()));
+        let docker = root.join(KNOWN_PROBES[4]);
+        fs::create_dir_all(docker.parent().unwrap()).unwrap();
+        let mut file = fs::File::create(&docker).unwrap();
+        file.set_len(16 * 1024 * 1024).unwrap();
+        let cached = file.metadata().unwrap();
+        let old_alloc = cached.blocks() * 512;
+        assert!(sparse(old_alloc, cached.len()));
+        let mut scan = snapshot(50_000, 1);
+        scan.entries.push(macdisk::DiskEntry {
+            path: docker.to_str().unwrap().into(),
+            name: "Docker.raw".into(),
+            parent_path: docker.parent().unwrap().to_str().unwrap().into(),
+            kind: "file".into(),
+            allocated_bytes: old_alloc,
+            logical_bytes: cached.len(),
+            file_count: 1,
+            directory_count: 0,
+            complete: true,
+        });
+
+        file.write_all(&vec![1; 5 * 1024 * 1024]).unwrap();
+        let live = file.metadata().unwrap();
+        let alloc = live.blocks() * 512;
+        assert_eq!(live.len(), cached.len());
+        assert!(!sparse(alloc, live.len()));
+        let mut result = json!({});
+        snapshot_fields(
+            &mut result,
+            &scan,
+            &root,
+            true,
+            &json!({}),
+            "cached",
+            true,
+            None,
+        );
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(result["sparseFiles"], json!([]));
+        let protected = &result["candidates"]["l3Protected"][0];
+        assert_eq!(protected["p"], json!(docker));
+        assert_eq!(protected["alloc"], alloc);
+    }
+
+    #[test]
+    fn pending_archives_survive_a_full_page_of_incidental_matches() {
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("cublet-protected-page-{}", std::process::id()));
+        let archives = root.join("Library/Developer/Xcode/Archives");
+        fs::create_dir_all(&archives).unwrap();
+        let mut scan = snapshot(50_000, 1);
+        for n in 1..=20 {
+            scan.entries.push(macdisk::DiskEntry {
+                path: root.join(format!("WeChat-{n}")).to_str().unwrap().into(),
+                name: format!("WeChat-{n}"),
+                parent_path: root.to_str().unwrap().into(),
+                kind: "directory".into(),
+                allocated_bytes: n,
+                logical_bytes: n,
+                file_count: 1,
+                directory_count: 0,
+                complete: true,
+            });
+        }
+        let mut result = json!({});
+        snapshot_fields(
+            &mut result,
+            &scan,
+            &root,
+            true,
+            &json!({}),
+            "cached",
+            true,
+            None,
+        );
+        let rows = result["candidates"]["l3Protected"].as_array().unwrap();
+        assert_eq!(rows.len(), 16);
+        assert_eq!(rows[0]["p"], json!(archives));
+        assert_eq!(rows[0]["sizePending"], true);
+        assert_eq!(rows[1]["alloc"], 20);
+        assert_eq!(rows[15]["alloc"], 6);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn warm_installers_reach_downloads_after_more_than_512_home_entries() {
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("cublet-downloads-{}", std::process::id()));
+        let downloads = root.join("Downloads");
+        fs::create_dir_all(&downloads).unwrap();
+        for n in 0..600 {
+            fs::write(root.join(n.to_string()), b"").unwrap();
+        }
+        for name in ["first.dmg", "second.dmg", "third.pkg", "fourth.xip"] {
+            fs::write(downloads.join(name), b"installer").unwrap();
+        }
+        let mut result = json!({});
+        snapshot_fields(
+            &mut result,
+            &snapshot(50_000, 1),
+            &root,
+            true,
+            &json!({}),
+            "cached",
+            true,
+            None,
+        );
+        assert!(result.get("l2ReviewTruncated").is_none());
+        assert_eq!(
+            result["candidates"]["l2Review"].as_array().unwrap().len(),
+            4
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn warm_installer_budget_counts_both_directories_and_reports_truncation() {
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("cublet-installers-{}", std::process::id()));
+        let downloads = root.join("Downloads");
+        fs::create_dir_all(&downloads).unwrap();
+        fs::write(root.join("other"), b"").unwrap();
+        for i in 0..=INSTALLER_ENTRY_LIMIT {
+            fs::write(downloads.join(format!("{i}.dmg")), b"").unwrap();
+        }
+        let mut hints = Hints::default();
+        hints.installers(&root, true, Instant::now() + Duration::from_secs(10));
+        assert_eq!(hints.review.len(), INSTALLER_ENTRY_LIMIT - 2);
+        assert!(hints.installers_truncated);
+        let mut expired = Hints::default();
+        expired.installers(&root, true, Instant::now());
+        assert!(expired.installers_truncated && expired.review.is_empty());
+        for freshness in ["cached", "historical"] {
+            let mut result = json!({});
+            snapshot_fields(
+                &mut result,
+                &snapshot(50_000, 1),
+                &root,
+                true,
+                &json!({}),
+                freshness,
+                true,
+                None,
+            );
+            assert_eq!(result["l2ReviewTruncated"], true);
+            assert!(result["candidates"]["l2Review"].as_array().unwrap().len() <= 10);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unindexed_known_directories_are_pending_only_when_confirmed() {
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("cublet-pending-{}", std::process::id()));
+        for rel in [
+            "Library/Developer/Xcode/Archives",
+            "Library/Developer/CoreSimulator",
+        ] {
+            fs::create_dir_all(root.join(rel)).unwrap();
+        }
+        std::os::unix::fs::symlink(root.join("Library"), root.join(".cache")).unwrap();
+        fs::create_dir_all(root.join("Library/huggingface/hub")).unwrap();
+        for freshness in ["cached", "historical"] {
+            let mut result = json!({});
+            snapshot_fields(
+                &mut result,
+                &snapshot(50_000, 1),
+                &root,
+                true,
+                &json!({}),
+                freshness,
+                true,
+                None,
+            );
+            for (key, rel) in [
+                ("l3Protected", "Library/Developer/Xcode/Archives"),
+                ("l1Manual", "Library/Developer/CoreSimulator"),
+            ] {
+                let rows = result["candidates"][key].as_array().unwrap();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0]["p"], json!(root.join(rel)));
+                assert_eq!(rows[0]["alloc"], 0);
+                assert_eq!(rows[0]["sizePending"], true);
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cold_progress_reuses_inventory_and_keeps_larger_partial_rows() {
+        let root = fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("cublet-cold-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let cache = root.join("Library/Caches/pip");
+        for p in [
+            cache.join("data"),
+            root.join("Downloads/one.dmg"),
+            root.join(KNOWN_PROBES[4]),
+            root.join(".cache/huggingface/hub/model"),
+        ] {
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, vec![1; 8192]).unwrap();
+        }
+        std::os::unix::fs::symlink(&cache, root.join(".ollama")).unwrap();
+        let quick = OnceLock::new();
+        let mut scan = snapshot(1, 0);
+        scan.status = "running".into();
+        scan.entries.push(macdisk::DiskEntry {
+            path: cache.to_str().unwrap().into(),
+            name: "pip".into(),
+            parent_path: cache.parent().unwrap().to_str().unwrap().into(),
+            kind: "directory".into(),
+            allocated_bytes: 100_000_000,
+            logical_bytes: 100_000_000,
+            file_count: 1,
+            directory_count: 0,
+            complete: true,
+        });
+        for partial in [None, Some(&scan)] {
+            let mut result = json!({"state":"running"});
+            progress_fields(
+                &mut result,
+                partial,
+                &root,
+                Path::new("/"),
+                true,
+                &json!({}),
+                true,
+                &quick,
+            )
+            .unwrap();
+            assert_eq!(result["coldStart"], true);
+            let c = &result["candidates"];
+            assert_eq!(c["l1Native"][0]["provider"], "pip_cache");
+            assert_eq!(c["l2Review"][0]["p"], "Downloads/one.dmg");
+            let protected = c["l3Protected"].as_array().unwrap();
+            for rel in [
+                "Library/Containers",
+                KNOWN_PROBES[4],
+                ".cache/huggingface/hub",
+            ] {
+                assert!(protected.iter().any(|row| row["p"] == rel), "{c}");
+            }
+            if partial.is_some() {
+                assert_eq!(c["l1Native"][0]["alloc"], 100_000_000);
+            } else {
+                fs::remove_file(root.join("Downloads/one.dmg")).unwrap();
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn cached_triage_marks_indexed_roots_unchecked_and_skips_empty_duplicates() {
         let mut scan = snapshot(8_700_000, 1000);
         let root = Path::new("/fixture");
@@ -1555,6 +2148,8 @@ mod tests {
             true,
             &json!({"limit":1}),
             "cached",
+            true,
+            None,
         );
         compact_paths(&mut result, root);
         assert_eq!(result["top"].as_array().unwrap().len(), 1);
@@ -1663,6 +2258,8 @@ mod tests {
                 &home,
                 true,
                 &json!({"limit":1}),
+                true,
+                &OnceLock::new(),
             )
             .unwrap();
             assert_eq!(result["freshness"], freshness);

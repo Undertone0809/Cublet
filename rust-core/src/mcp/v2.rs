@@ -16,7 +16,7 @@ pub(super) fn instructions(cleanup: bool) -> String {
     let intro = if cleanup {
         "This profile supports scoped cache reclamation only."
     } else {
-        r#"For explicit triage plus cleanup call disk_reclaim(scope=..., mode="execute", includeTriage=true) ONCE. No separate disk_inspect, preview, post-verification or shell check. For read-only triage or growth call disk_inspect(path=..., mode="triage"|"growth") ONCE. Never run shell du/find. For growth queries, disk_inspect(mode='growth') already includes exact baselineIso/currentIso timestamps and topGrew deltas—do not run shell stat/find to re-verify. Review unreadable paths and sparse files. L2 requires review. Never manually remove L3 stores. On macOS app_uninstall has a STRICT TWO-TURN RULE. Turn 1 ONLY search + preview, NEVER execute. List cleanup mode and the exact path, bytes and warning for EVERY item in uncheckedSharedData (shared Application Support data), then ask for confirmation. Turn 2 only after confirmation execute with confirmed=true."#
+        r#"For explicit triage plus cleanup call disk_reclaim(scope=..., mode="execute", includeTriage=true) ONCE. No separate disk_inspect, preview, post-verification or shell check. For read-only triage or growth call disk_inspect(path=..., mode="triage"|"growth") ONCE. For disk_inspect(mode="triage"), omit refresh to reuse recent large indexes in ~1s. Pass refresh=true only when a fresh live scan is needed. Never run shell du/find/stat to re-verify triage. For growth queries, disk_inspect(mode='growth') already includes exact baselineIso/currentIso timestamps and topGrew deltas—do not run shell stat/find to re-verify. Review unreadable paths and sparse files. L2 requires review. Never manually remove L3 stores. On macOS app_uninstall has a STRICT TWO-TURN RULE. Turn 1 ONLY search + preview, NEVER execute. List cleanup mode and the exact path, bytes and warning for EVERY item in uncheckedSharedData (shared Application Support data), then ask for confirmation. Turn 2 only after confirmation execute with confirmed=true."#
     };
     let recovery = if cleanup {
         String::new()
@@ -24,7 +24,7 @@ pub(super) fn instructions(cleanup: bool) -> String {
         format!(" For an expired uninstall preview, {STALE_PREVIEW}")
     };
     format!(
-        r#"{intro}{recovery} For explicit cache cleanup only call disk_reclaim(scope=..., mode="execute") directly ONCE. Skip preview and do not re-inspect or verify by shell. Execute only with explicit authorization for permanent deletion. Batch providers and set a byte goal when appropriate. Resolve relative p fields against root. If still running use job_status with jobId instead of restarting. Report retained targets and errors. Use observedDeltaBytes for actual space changes. Deleted allocation can differ due to snapshots, clones and concurrent writes."#
+        r#"{intro}{recovery} For explicit cache cleanup only call disk_reclaim(scope=..., mode="execute") directly ONCE. Skip preview and do not re-inspect or verify by shell. Execute only with explicit authorization for permanent deletion. If Move to Trash blocks cleanup, explain that Trash does not free space and let the user change Cublet Settings. Never bypass the guard. Batch providers and set a byte goal when appropriate. Resolve relative p fields against root. If still running use job_status with jobId instead of restarting. Report retained targets and errors. Use observedDeltaBytes for actual space changes. Deleted allocation can differ due to snapshots, clones and concurrent writes."#
     )
 }
 
@@ -56,6 +56,12 @@ impl Server {
             && (self.cleanup_profile || args["scope"].as_str().is_none())
         {
             return Err("includeTriage: true requires a scope and the default profile with disk_inspect enabled".into());
+        }
+        // Only a read-only Home preview accepts the exact shorthand. Mutation
+        // requests still require an explicit absolute scope.
+        if name == "disk_reclaim" && args["mode"] != "execute" && args["scope"] == "~" {
+            let home = dirs::home_dir().ok_or("Home unavailable")?;
+            args["scope"] = json!(home.to_str().ok_or("Invalid Home path")?);
         }
         for path in args.get("scope").into_iter().chain(args.get("path")) {
             if !Path::new(path.as_str().unwrap()).is_absolute() {
@@ -268,7 +274,7 @@ type Receipt = Result<Value, String>;
 // cancellation reaches it, and never start deletion on a partial snapshot.
 fn pre_clean_triage(scope: &Value, enabled: bool, cancel: &AtomicBool) -> Receipt {
     let mut snapshot = inspect::start_inspection(
-        &json!({"path":scope,"mode":"triage","refresh":true,"limit":12,"waitMs":100}),
+        &json!({"path":scope,"mode":"triage","limit":12,"waitMs":100}),
         enabled,
         false,
     )?;

@@ -2,6 +2,7 @@
 use serde::{Deserialize, Serialize};
 mod cache_codec;
 mod compact_tree;
+pub(crate) use compact_tree::resident_directory_hints;
 mod fsevents;
 #[cfg(test)]
 use cache_codec::decode_cache_bytes;

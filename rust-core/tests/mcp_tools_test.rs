@@ -135,6 +135,8 @@ impl Rpc {
         assert!(instructions.contains("Skip preview"));
         if !flags.contains(&"--profile") {
             assert!(instructions.contains("includeTriage=true"));
+            assert!(instructions.contains("omit refresh"));
+            assert!(instructions.contains("refresh=true"));
             assert!(instructions.contains("STRICT TWO-TURN RULE"));
             assert!(instructions.contains("uncheckedSharedData"));
             assert!(instructions.contains("ask for confirmation again"));
@@ -423,6 +425,9 @@ fn detached_full_profile_calls_every_tool_with_owned_fixtures() {
     assert_eq!(receipt["root"], json!(scope));
     let triage = &receipt["triage"];
     assert_eq!(triage["state"], "complete", "{receipt}");
+    assert_ne!(triage["freshness"], "cached");
+    assert!(triage["sparseFiles"].is_array());
+    assert!(triage["unreadable"].is_object());
     assert!(triage["top"].as_array().unwrap().len() <= 12);
     for k in ["volume", "cleanupDisposition", "root"] {
         assert!(triage.get(k).is_none());
@@ -1082,5 +1087,61 @@ done < "${0%/*}/inventory"
     let receipt = rpc.call("disk_reclaim", args);
     assert_eq!(receipt["deletedFiles"], 1, "{receipt}");
     assert!(!file.exists());
+    rpc.finish();
+}
+
+#[test]
+fn reclaim_preview_reuses_large_triage_and_preserves_diagnostics() {
+    let fixture = Fixture::new();
+    let scope = fixture.0.join("home/workspace");
+    let files = scope.join("before");
+    fs::create_dir_all(&files).unwrap();
+    // Exercise the actual default reuse threshold without forcing refresh=false.
+    for i in 0..50_000 {
+        fs::File::create(files.join(i.to_string())).unwrap();
+    }
+    fs::write(files.join("data"), vec![1; 65536]).unwrap();
+    let mut writer = Rpc::start(&fixture.0, &[]);
+    let first = writer.call("disk_inspect", json!({"path":scope,"limit":12}));
+    assert_eq!(first["state"], "complete", "{first}");
+    writer.finish();
+    fs::rename(&files, scope.join("after")).unwrap();
+    let mut reader = Rpc::start(&fixture.0, &[]);
+    let receipt = reader.call(
+        "disk_reclaim",
+        json!({
+            "mode":"preview","scope":scope,"includeTriage":true,"providers":["pip_cache"]
+        }),
+    );
+    let triage = &receipt["triage"];
+    assert_eq!(triage["freshness"], "cached", "{receipt}");
+    assert_eq!(triage["updatedAtMs"], first["updatedAtMs"]);
+    assert_eq!(triage["top"], first["top"]);
+    assert!(triage["candidates"].is_object());
+    assert!(triage["sparseFiles"].is_array());
+    assert!(triage["unreadable"].is_object());
+    reader.finish();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn home_preview_shorthand_resolves_before_triage_and_never_authorizes_execution() {
+    let fixture = Fixture::new();
+    let home = fixture.0.join("home");
+    let sentinel = home.join("Library/Application Support/com.apple.TCC/TCC.db");
+    fs::create_dir_all(sentinel.parent().unwrap()).unwrap();
+    fs::write(sentinel, b"fixture").unwrap();
+    let mut rpc = Rpc::start_with_inventory(&fixture.0, &["--allow-cleanup"]);
+    let preview = rpc.call(
+        "disk_reclaim",
+        json!({"scope":"~","mode":"preview","includeTriage":true}),
+    );
+    assert_eq!(preview["root"], json!(home));
+    assert_eq!(preview["triage"]["state"], "complete", "{preview}");
+    rpc.call_error(
+        "disk_reclaim",
+        json!({"scope":"~","mode":"execute"}),
+        "Expected absolute paths",
+    );
     rpc.finish();
 }

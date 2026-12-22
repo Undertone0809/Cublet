@@ -202,7 +202,7 @@ fn processes() -> Result<Vec<OsString>, String> {
 pub(super) struct Guard(Option<(Instant, Result<Vec<OsString>, String>)>);
 #[cfg(test)]
 thread_local! {
-    static MOCK_OPEN_PATHS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static MOCK_OPEN_PATHS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static BATCH_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -239,7 +239,7 @@ impl Guard {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Counts {
     pub files: u64,
     pub dirs: u64,
@@ -259,7 +259,23 @@ struct Directory {
     // A retained descendant keeps every directory along its path in place.
     retained: bool,
 }
+// Keep exact counts even when a large DerivedData tree would overflow MCP.
+#[derive(Default)]
+pub(super) struct SkippedProjects {
+    pub count: u64,
+    pub samples: Vec<(OsString, &'static str)>,
+}
+impl SkippedProjects {
+    fn record(&mut self, name: OsString, reason: &'static str) {
+        self.count += 1;
+        if self.samples.len() < MAX_ISSUES {
+            self.samples.push((name, reason));
+        }
+    }
+}
+
 pub(super) struct Inventory {
+    pub skipped: SkippedProjects,
     root: PathBuf,
     kind: &'static str,
     tree: Node,
@@ -291,7 +307,15 @@ fn boundary(kind: &str, name: &OsStr) -> bool {
         _ => false,
     }
 }
+const SWIFTPM_RETAINED: &str = "SwiftPM Git checkouts/repositories retained";
+
+enum Visit {
+    Scanned(Directory),
+    Protected(&'static str),
+}
 struct Walk<'a> {
+    skipped: SkippedProjects,
+    derived_data_root: bool,
     tracked: &'a git::Tracked,
     kind: &'static str,
     start: Instant,
@@ -300,13 +324,15 @@ struct Walk<'a> {
     counts: Counts,
 }
 impl Walk<'_> {
+    // Propagate protected boundaries up to the owning project. Other failures
+    // (including cancellation, identity changes and budget limits) stay fatal.
     fn visit(
         &mut self,
         dir: &File,
         identity: &Identity,
         depth: usize,
         relative: &Path,
-    ) -> Result<Directory, String> {
+    ) -> Result<Visit, String> {
         if depth > 128 {
             return Err("Cache nesting limit reached".into());
         }
@@ -317,18 +343,48 @@ impl Walk<'_> {
             Duration::from_secs(PREVIEW_SECONDS),
         )?;
         self.remaining -= names.len();
+        // Only the immediate SourcePackages of a DerivedData project qualifies.
+        let source_packages = self.kind == "xcode_derived_data"
+            && depth == 1 + usize::from(self.derived_data_root)
+            && relative
+                .file_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case("SourcePackages"));
         let mut children = Vec::with_capacity(names.len());
         let mut retained = false;
         for name in names {
             check_budget(self.cancel, self.start, PREVIEW_SECONDS)?;
+            // Omit the entire subtree from the mutation plan, including its root.
+            if source_packages
+                && (name.eq_ignore_ascii_case("checkouts")
+                    || name.eq_ignore_ascii_case("repositories"))
+            {
+                self.skipped
+                    .record(relative.join(&name).into_os_string(), SWIFTPM_RETAINED);
+                retained = true;
+                continue;
+            }
             let stat = stat_child(dir, &name)?;
             let child = Identity::stat(&stat);
-            if child.dev != identity.dev
-                || stat_is_placeholder(&stat)
-                || cloud_path(Path::new(&name))
-                || boundary(self.kind, &name)
-            {
-                return Err("Mount, cloud placeholder or source boundary retained".into());
+            let project = self.derived_data_root
+                && depth == 0
+                && stat.st_mode & libc::S_IFMT == libc::S_IFDIR
+                && !excluded_name(self.kind, &name);
+            let boundary = if child.dev != identity.dev {
+                Some("Mount boundary retained")
+            } else if stat_is_placeholder(&stat) || cloud_path(Path::new(&name)) {
+                Some("Cloud path or placeholder retained")
+            } else if boundary(self.kind, &name) {
+                Some("Protected source boundary retained")
+            } else {
+                None
+            };
+            if let Some(reason) = boundary {
+                if project {
+                    self.skipped.record(name, reason);
+                    retained = true;
+                    continue;
+                }
+                return Ok(Visit::Protected(reason));
             }
             let path = relative.join(&name);
             if self.tracked.contains(&path, &child) {
@@ -340,7 +396,30 @@ impl Walk<'_> {
                 libc::S_IFDIR => {
                     let handle = open_child(dir, &name)?;
                     verify(&handle, &child)?;
-                    let subtree = self.visit(&handle, &child, depth + 1, &path)?;
+                    let before = project.then(|| {
+                        (
+                            self.counts.clone(),
+                            self.skipped.count,
+                            self.skipped.samples.len(),
+                        )
+                    });
+                    let subtree = match self.visit(&handle, &child, depth + 1, &path)? {
+                        Visit::Scanned(subtree) => subtree,
+                        Visit::Protected(reason) => {
+                            let Some((counts, skipped, samples)) = before else {
+                                return Ok(Visit::Protected(reason));
+                            };
+                            // remove() visits children of retained directories. Omit
+                            // this whole project without refunding the walk budget.
+                            self.counts = counts;
+                            // A whole-project boundary supersedes any earlier SwiftPM skips.
+                            self.skipped.count = skipped;
+                            self.skipped.samples.truncate(samples);
+                            self.skipped.record(name, reason);
+                            retained = true;
+                            continue;
+                        }
+                    };
                     retained |= subtree.retained;
                     if !subtree.retained {
                         self.counts.dirs += 1;
@@ -378,7 +457,7 @@ impl Walk<'_> {
             });
         }
         verify(dir, identity)?;
-        Ok(Directory { children, retained })
+        Ok(Visit::Scanned(Directory { children, retained }))
     }
 }
 fn verify(dir: &File, expected: &Identity) -> Result<(), String> {
@@ -398,6 +477,9 @@ pub(super) fn inventory(path: &Path, cancel: &AtomicBool) -> Result<Inventory, S
     }
     let tracked = git::Tracked::load(&root)?;
     let mut walk = Walk {
+        skipped: Default::default(),
+        derived_data_root: kind == "xcode_derived_data"
+            && root.ends_with("Library/Developer/Xcode/DerivedData"),
         tracked: &tracked,
         kind,
         start: Instant::now(),
@@ -405,9 +487,13 @@ pub(super) fn inventory(path: &Path, cancel: &AtomicBool) -> Result<Inventory, S
         remaining: 1_000_000,
         counts: Counts::default(),
     };
-    let directory = Some(walk.visit(&handle, &identity, 0, Path::new(""))?);
+    let directory = match walk.visit(&handle, &identity, 0, Path::new(""))? {
+        Visit::Scanned(directory) => directory,
+        Visit::Protected(reason) => return Err(reason.into()),
+    };
     let counts = walk.counts;
     Ok(Inventory {
+        skipped: walk.skipped,
         tracked,
         root,
         kind,
@@ -416,7 +502,7 @@ pub(super) fn inventory(path: &Path, cancel: &AtomicBool) -> Result<Inventory, S
             name: OsString::new(),
             identity,
             alloc: 0,
-            directory,
+            directory: Some(directory),
         },
     })
 }
@@ -1211,6 +1297,251 @@ mod tests {
             );
             assert_eq!(fs::read(&original).unwrap(), b"shared");
         }
+    }
+
+    #[test]
+    fn swiftpm_subtrees_are_opaque_at_both_scopes_even_when_nothing_else_remains() {
+        for direct in [false, true] {
+            let f = Fixture::new();
+            let root = f.0.join("Library/Developer/Xcode/DerivedData");
+            let app = root.join("App-1");
+            let target = if direct { &app } else { &root };
+            let packages = app.join(if direct {
+                "sOuRcEpAcKaGeS"
+            } else {
+                "SourcePackages"
+            });
+            let checkouts = packages.join(if direct { "CheckOuts" } else { "checkouts" });
+            let mirrors = packages.join(if direct {
+                "REPOSITORIES"
+            } else {
+                "repositories"
+            });
+            let dep = checkouts.join("dep");
+            let protected = [
+                dep.join(".git/refs/tags/local"),
+                dep.join(".git/worktrees/other/gitdir"),
+                dep.join(".git/index"),
+                dep.join(".env"),
+                dep.join("package.json"),
+                mirrors.join("dep-123/refs/heads/local"),
+                mirrors.join("dep-123/HEAD"),
+            ];
+            for path in &protected {
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, b"local work").unwrap();
+            }
+            std::os::unix::fs::symlink("package.json", dep.join("link")).unwrap();
+            let artifacts = packages.join("artifacts");
+            let build = app.join("Build");
+            let sibling = root.join("CleanApp");
+            for file in [
+                build.join("build.o"),
+                artifacts.join("lib.xcframework/bin"),
+                sibling.join("object"),
+            ] {
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                fs::write(file, b"cache").unwrap();
+            }
+            let service = AgentCleanup::new(f.0.join("journal"), true).unwrap();
+            let cancel = AtomicBool::new(false);
+            // Repeat after cleanup to cover a target containing only retained paths.
+            for mixed in [true, false] {
+                let files = if mixed { 2 + u64::from(!direct) } else { 0 };
+                let mut args = json!({"paths":[target],"mode":"preview"});
+                let preview = service.reclaim(&args, &cancel).unwrap();
+                let row = &preview["targets"][0];
+                assert_eq!(
+                    row["status"],
+                    if mixed { "ready" } else { "retained" },
+                    "{preview}"
+                );
+                assert_eq!(row["files"], files);
+                assert_eq!(row["retainedCount"], 2);
+                assert_eq!(build.exists(), mixed);
+                for path in [&checkouts, &mirrors] {
+                    assert!(
+                        row["retainedProjects"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|r| r["p"] == json!(path)
+                                && r["provider"] == "xcode_derived_data"
+                                && r["reason"] == SWIFTPM_RETAINED
+                                && r["disposition"] == "retained"),
+                        "{preview}"
+                    );
+                }
+                args["mode"] = json!("execute");
+                let receipt = service.reclaim(&args, &cancel).unwrap();
+                assert_eq!(receipt["state"], "partial", "{receipt}");
+                assert_eq!(receipt["retainedEntries"], 2);
+                assert_eq!(receipt["deletedFiles"], files);
+                assert_eq!(
+                    receipt["deletedDirs"],
+                    if mixed { 3 + u64::from(!direct) } else { 0 }
+                );
+                assert_eq!(
+                    receipt["cleaned"].as_array().unwrap().len(),
+                    usize::from(mixed)
+                );
+                for item in row["retainedProjects"].as_array().unwrap() {
+                    assert!(receipt["retained"].as_array().unwrap().contains(item));
+                }
+                assert!(!build.exists() && !artifacts.exists());
+                assert_eq!(sibling.exists(), direct);
+                for path in &protected {
+                    assert_eq!(fs::read(path).unwrap(), b"local work");
+                }
+                assert_eq!(
+                    fs::read_link(dep.join("link")).unwrap(),
+                    Path::new("package.json")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn derived_data_skips_whole_unsafe_projects_only_for_parent_inventory() {
+        let f = Fixture::new();
+        let cancel = AtomicBool::new(false);
+        let root = f.0.join("Library/Developer/Xcode/DerivedData");
+        let clean = root.join("CleanApp-xyz");
+        fs::create_dir_all(&clean).unwrap();
+        fs::write(clean.join("artifact"), b"ok").unwrap();
+        let mut protected = vec![];
+        for (project, boundary) in [
+            ("ManualRepo", ".git"),
+            ("Nested", "nested/SourcePackages/checkouts/pkg/.git"),
+            ("ArchiveApp", "SourcePackages/artifacts/Archives"),
+            ("SimulatorApp", "SourcePackages/artifacts/CoreSimulator"),
+            ("ManualPackage", "SourcePackages/package.json"),
+        ] {
+            let app = root.join(project);
+            let marker = app.join(boundary);
+            fs::create_dir_all(marker.parent().unwrap()).unwrap();
+            fs::write(app.join("artifact"), [42; 8192]).unwrap();
+            fs::write(&marker, b"protected").unwrap();
+            assert!(inventory(&app, &cancel).is_err());
+            protected.push((app, marker));
+        }
+        let service = AgentCleanup::new(f.0.join("journal"), true).unwrap();
+        let preview = service
+            .reclaim(
+                &json!({"paths":[root.join("ManualRepo")],"mode":"preview"}),
+                &cancel,
+            )
+            .unwrap();
+        assert_eq!(
+            preview["targets"][0]["status"], "inspection_unavailable",
+            "{preview}"
+        );
+        let plan = inventory(&root, &cancel).unwrap();
+        assert_eq!(
+            (plan.counts.files, plan.counts.logical, plan.counts.dirs),
+            (1, 2, 1)
+        );
+        assert!(plan.tree.directory.as_ref().unwrap().retained);
+        execution(&cancel).execute(plan).unwrap();
+        assert!(!clean.exists());
+        for (app, marker) in protected {
+            assert_eq!(fs::read(marker).unwrap(), b"protected");
+            assert_eq!(fs::read(app.join("artifact")).unwrap(), [42; 8192]);
+        }
+    }
+
+    #[test]
+    fn derived_data_receipts_report_protected_projects_with_and_without_clean_siblings() {
+        for mixed in [true, false] {
+            let f = Fixture::new();
+            let cancel = AtomicBool::new(false);
+            let service = AgentCleanup::new(f.0.join("journal"), true).unwrap();
+            let root = f.0.join("Library/Developer/Xcode/DerivedData");
+            let bad = root.join("ManualRepo");
+            fs::create_dir_all(bad.join("SourcePackages/checkouts/dep")).unwrap();
+            fs::create_dir_all(bad.join(".git")).unwrap();
+            fs::write(bad.join("keep"), b"source").unwrap();
+            let clean = root.join("CleanApp");
+            if mixed {
+                fs::create_dir(&clean).unwrap();
+                fs::write(clean.join("build"), b"artifact").unwrap();
+            }
+            let mut args = json!({"mode":"preview","providers":["xcode_derived_data"]});
+            if mixed {
+                args["scope"] = json!(f.0);
+            } else {
+                args["paths"] = json!([root]);
+            }
+            let expected = if mixed {
+                bad.strip_prefix(&f.0).unwrap()
+            } else {
+                &bad
+            };
+            let preview = service.reclaim(&args, &cancel).unwrap();
+            let row = &preview["targets"][0];
+            assert_eq!(row["retainedCount"], 1, "{preview}");
+            assert_eq!(row["status"], if mixed { "ready" } else { "retained" });
+            assert_eq!(row["files"], u64::from(mixed));
+            assert_eq!(clean.exists(), mixed);
+            let project = &row["retainedProjects"][0];
+            assert_eq!(project["p"], json!(expected));
+            assert_eq!(project["provider"], "xcode_derived_data");
+            assert_eq!(project["disposition"], "retained");
+            assert!(project["reason"]
+                .as_str()
+                .unwrap()
+                .contains("source boundary"));
+            args["mode"] = json!("execute");
+            let receipt = service.reclaim(&args, &cancel).unwrap();
+            assert_eq!(receipt["state"], "partial", "{receipt}");
+            assert_eq!(receipt["retainedEntries"], 1);
+            assert_eq!(receipt["retained"], row["retainedProjects"]);
+            assert_eq!(receipt["deletedFiles"], u64::from(mixed));
+            assert_eq!(
+                receipt["cleaned"].as_array().unwrap().len(),
+                usize::from(mixed)
+            );
+            assert!(!clean.exists());
+            assert!(bad.join(".git").is_dir());
+            assert_eq!(fs::read(bad.join("keep")).unwrap(), b"source");
+        }
+    }
+
+    #[test]
+    fn derived_data_bounds_project_samples_but_counts_every_skipped_root() {
+        let f = Fixture::new();
+        let cancel = AtomicBool::new(false);
+        let service = AgentCleanup::new(f.0.join("journal"), true).unwrap();
+        let root = f.0.join("Library/Developer/Xcode/DerivedData");
+        for i in 0..=MAX_ISSUES {
+            fs::create_dir_all(root.join(format!("OneDrive-{i}"))).unwrap();
+        }
+        let reclaim = |mode| {
+            service
+                .reclaim(
+                    &json!({"mode":mode,"scope":f.0,"providers":["xcode_derived_data"]}),
+                    &cancel,
+                )
+                .unwrap()
+        };
+        let preview = reclaim("preview");
+        let row = &preview["targets"][0];
+        assert_eq!(row["retainedCount"], MAX_ISSUES + 1);
+        assert_eq!(
+            row["retainedProjects"].as_array().unwrap().len(),
+            MAX_ISSUES
+        );
+        assert_eq!(row["omittedProjects"], 1);
+        let receipt = reclaim("execute");
+        assert_eq!(receipt["state"], "partial");
+        assert_eq!(receipt["retainedEntries"], MAX_ISSUES + 1);
+        assert_eq!(receipt["omittedProjects"], 1);
+        assert_eq!(receipt["retained"].as_array().unwrap().len(), MAX_ISSUES);
+        assert!(receipt["retained"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("Cloud"));
+        assert_eq!(fs::read_dir(root).unwrap().count(), MAX_ISSUES + 1);
     }
 
     #[test]

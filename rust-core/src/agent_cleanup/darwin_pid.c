@@ -38,12 +38,29 @@ static int inaccessible_or_gone(int error) {
     return error == EPERM || error == EACCES || error == ESRCH;
 }
 
-static int vnode_in_root(const struct vnode_info_path *node, const char *root,
-                         size_t len, uint32_t dev) {
-    if (node->vip_vi.vi_stat.vst_dev != dev) return 0;
+// Each bit identifies one independently guarded root on the selected volume.
+// Multiple roots can match the same vnode, including nested preview targets.
+struct open_roots {
+    const char *const *paths;
+    size_t lengths[64];
+    uint32_t dev;
+    size_t count;
+    uint64_t all;
+    _Atomic uint64_t found;
+};
+
+static int record_vnode(const struct vnode_info_path *node, struct open_roots *roots) {
+    if (node->vip_vi.vi_stat.vst_dev != roots->dev) return 0;
     const char *path = node->vip_path;
-    return !strncmp(path, root, len) &&
-           (len == 1 || path[len] == '\0' || path[len] == '/');
+    uint64_t mask = 0;
+    for (size_t i = 0; i < roots->count; i++) {
+        size_t len = roots->lengths[i];
+        if (!strncmp(path, roots->paths[i], len) &&
+            (len == 1 || path[len] == '\0' || path[len] == '/')) {
+            mask |= UINT64_C(1) << i;
+        }
+    }
+    return mask && (atomic_fetch_or(&roots->found, mask) | mask) == roots->all;
 }
 
 // XNU's PROC_PIDREGIONPATHINFO2 returns the next vnode-backed region,
@@ -62,9 +79,7 @@ struct region_scan {
     int count;
     pid_t self;
     int flavor;
-    const char *root;
-    size_t len;
-    uint32_t dev;
+    struct open_roots *roots;
     atomic_int next_pid;
     atomic_int result;
 };
@@ -93,7 +108,7 @@ static void inspect_regions(void *context, size_t worker) {
                 return;
             }
             if (region.prp_vip.vip_path[0] &&
-                vnode_in_root(&region.prp_vip, scan->root, scan->len, scan->dev)) {
+                record_vnode(&region.prp_vip, scan->roots)) {
                 atomic_store(&scan->result, 1);
                 return;
             }
@@ -105,12 +120,19 @@ static void inspect_regions(void *context, size_t worker) {
     }
 }
 
-// 1 = open, 0 = idle, negative errno = incomplete inspection.
+// Found bits remain positive evidence on failure. A negative errno means
+// every unmatched root must be retained as inspection unavailable.
 // Reuse the descriptor buffer across processes. Both lists can grow between
 // calls, so retry a full buffer rather than accepting a truncated snapshot.
-int cublet_darwin_open_path(const char *root, uint32_t dev) {
-    const size_t len = strlen(root);
-    if (len >= MAXPATHLEN) return -ENAMETOOLONG;
+int cublet_darwin_open_paths(const char *const *paths, size_t n, uint32_t dev, uint64_t *found) {
+    if (n == 0 || n > 64) return -EINVAL;
+    struct open_roots roots = {
+        .paths = paths, .count = n, .dev = dev, .all = UINT64_MAX >> (64 - n),
+    };
+    for (size_t i = 0; i < n; i++) {
+        roots.lengths[i] = strlen(paths[i]);
+        if (roots.lengths[i] >= MAXPATHLEN) return -ENAMETOOLONG;
+    }
     const pid_t self = getpid();
     const int region_flavor = mapped_region_flavor(self);
     pid_t *pids = NULL;
@@ -144,8 +166,8 @@ int cublet_darwin_open_path(const char *root, uint32_t dev) {
         errno = 0;
         int size = proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, &vpi, sizeof(vpi));
         if (size == sizeof(vpi)) {
-            if (vnode_in_root(&vpi.pvi_cdir, root, len, dev) ||
-                (vpi.pvi_rdir.vip_path[0] && vnode_in_root(&vpi.pvi_rdir, root, len, dev))) {
+            if (record_vnode(&vpi.pvi_cdir, &roots) ||
+                (vpi.pvi_rdir.vip_path[0] && record_vnode(&vpi.pvi_rdir, &roots))) {
                 result = 1;
                 goto done;
             }
@@ -199,7 +221,7 @@ int cublet_darwin_open_path(const char *root, uint32_t dev) {
                 result = -(errno ? errno : EIO);
                 goto done;
             }
-            if (vnode_in_root(&info.pvip, root, len, dev)) {
+            if (record_vnode(&info.pvip, &roots)) {
                 result = 1;
                 goto done;
             }
@@ -209,12 +231,13 @@ int cublet_darwin_open_path(const char *root, uint32_t dev) {
     // checks. dispatch_apply_f joins all workers before pids is released.
     struct region_scan scan = {
         .pids = pids, .count = count, .self = self, .flavor = region_flavor,
-        .root = root, .len = len, .dev = dev,
+        .roots = &roots,
     };
     dispatch_apply_f(8, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
                      &scan, inspect_regions);
     result = atomic_load(&scan.result);
 done:
+    *found = atomic_load(&roots.found);
     free(fds);
     free(pids);
     return result;

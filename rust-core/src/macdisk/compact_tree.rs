@@ -698,6 +698,56 @@ fn load_for(run: &Run) -> Option<Arc<CompactTree>> {
     *slot = Some(tree.clone());
     Some(tree)
 }
+/// Scheduling hints only. Inspect resident names without loading a tree or
+/// building adjacency lists, and reconstruct paths only for matching leaves.
+pub(crate) fn resident_directory_hints(
+    scan: &DiskScan,
+    scope: &Path,
+    names: &[&str],
+    max_depth: usize,
+    limit: usize,
+) -> Vec<(u64, PathBuf)> {
+    let Some(tree) = source_run(&scan.scan_id)
+        .ok()
+        .and_then(|run| run.compact.tree.lock().ok()?.clone())
+    else {
+        return vec![];
+    };
+    directory_hints(&tree, scope, names, max_depth, limit)
+}
+
+fn directory_hints(
+    tree: &CompactTree,
+    scope: &Path,
+    names: &[&str],
+    max_depth: usize,
+    limit: usize,
+) -> Vec<(u64, PathBuf)> {
+    tree.dirs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, dir)| {
+            if !dir.alive || !names.iter().any(|name| tree.name(i as u32) == *name) {
+                return None;
+            }
+            let mut parts = vec![];
+            let mut id = i as u32;
+            while id != ROOT {
+                if parts.len() > max_depth {
+                    return None;
+                }
+                parts.push(tree.name(id));
+                id = tree.dirs[id as usize].parent;
+            }
+            // A Mac-wide tree may contain many other roots. Only usable
+            // paths under the requested scope consume its hint budget.
+            let path: PathBuf = parts.into_iter().rev().collect();
+            (path.starts_with(scope) && path.to_str().is_some()).then_some((dir.rollup_alloc, path))
+        })
+        .take(limit)
+        .collect()
+}
+
 /// The resident tree may cover entries beyond the directory index budget.
 /// Never load a tree or build a full adjacency table just for a cache hint.
 pub(super) fn resident_allocations(run: &Run, paths: &[PathBuf], values: &mut [Option<u64>]) {
