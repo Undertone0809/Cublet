@@ -698,6 +698,24 @@ fn load_for(run: &Run) -> Option<Arc<CompactTree>> {
     *slot = Some(tree.clone());
     Some(tree)
 }
+/// The resident tree may cover entries beyond the directory index budget.
+/// Never load a tree or build a full adjacency table just for a cache hint.
+pub(super) fn resident_allocations(run: &Run, paths: &[PathBuf], values: &mut [Option<u64>]) {
+    let Some(tree) = run.compact.tree.lock().ok().and_then(|tree| tree.clone()) else {
+        return;
+    };
+    let Some(links) = tree.meta.links.get() else {
+        return;
+    };
+    for (path, value) in paths.iter().zip(values) {
+        if value.is_none() {
+            *value = links
+                .find(&tree, path)
+                .map(|id| tree.dirs[id as usize].rollup_alloc);
+        }
+    }
+}
+
 pub(super) fn layer(run: &Run, parent: &Path) -> Option<DirectoryIndex> {
     let tree = load_for(run)?;
     let links = tree.meta.links.get_or_init(|| Arc::new(Links::new(&tree)));
@@ -873,23 +891,40 @@ fn refresh(run: &Run, roots: &[PathBuf], key: &str) -> Result<(), RefreshError> 
         .lock()
         .unwrap()
         .live_snapshot(roots, run.allow_protected, true);
-    let cache = if let Some(snapshot) = live {
-        Cache {
-            version: CACHE_VERSION,
-            key: key.into(),
-            snapshot,
-            index: DirectoryIndex::new(),
-            index_complete: false,
-            file_details: FileDetails::default(),
-        }
+    // Keep a resident tree authoritative. Otherwise use the same generation
+    // preference as a cold reopen, and load the tree under the Desktop lock.
+    let (cache, seed_tree) = if let Some(snapshot) = live {
+        (
+            Cache {
+                version: CACHE_VERSION,
+                key: key.into(),
+                snapshot,
+                index: DirectoryIndex::new(),
+                index_complete: false,
+                file_details: FileDetails::default(),
+            },
+            None,
+        )
     } else {
         let _storage = cache_storage_lock().lock().map_err(RefreshError::Busy)?;
-        read_reopened_cache_at(&path, key, false)
-            .ok_or("No compatible saved scan")?
-            .value
+        let local = read_reopened_cache_at(&path, key, false);
+        if let Some(seed) = desktop_seed(
+            key,
+            local.as_ref().map(|c| (path.as_path(), &c.value.snapshot)),
+        ) {
+            let tree = CompactTree::load(&seed.path.with_extension("tree.cubt"))
+                .ok_or("No complete desktop tree was retained")?;
+            (seed.cache, Some(Arc::new(tree)))
+        } else {
+            (local.ok_or("No compatible saved scan")?.value, None)
+        }
     };
     let previous = cache.snapshot.scan_id.clone();
-    let tree = previous_tree(&path, &previous)?;
+    let seeded = seed_tree.is_some();
+    let tree = match seed_tree {
+        Some(tree) => tree,
+        None => previous_tree(&path, &previous)?,
+    };
     if !matches_scope(&tree.meta, roots, run.allow_protected, &previous)
         || cache.snapshot.index_policy_version != INDEX_POLICY_VERSION
     {
@@ -956,13 +991,14 @@ fn refresh(run: &Run, roots: &[PathBuf], key: &str) -> Result<(), RefreshError> 
     if volumes(roots).as_deref() != Some(&devices) || delta.latest_event_id < tree.meta.fsevent_id {
         return Err("FSEvents volume or cursor changed during catch-up".into());
     }
-    apply_delta(run, tree, cache, delta)
+    apply_delta(run, tree, cache, delta, seeded)
 }
 fn apply_delta(
     run: &Run,
     tree: Arc<CompactTree>,
     cache: Cache,
     delta: fsevents::Delta,
+    seeded: bool,
 ) -> Result<(), RefreshError> {
     let previous = cache.snapshot.scan_id.clone();
     let trace = &run.compact.trace;
@@ -988,9 +1024,9 @@ fn apply_delta(
     }
     // Reheader is legal only when the disk payload is the exact predecessor.
     // Silent publications always need standalone tables, even on an empty delta.
-    let reheader = unchanged && !memory_only && run.compact.background.is_none();
+    let reheader = !seeded && unchanged && !memory_only && run.compact.background.is_none();
     let mut cache = cache;
-    if let Some(old) = source {
+    if let Some(old) = source.filter(|_| !seeded) {
         // A pending locator points to the current pathname. Materialize it
         // before rotation, so the old scan stays navigable after the rename.
         if !ensure_resident_index(&old) {
@@ -1014,7 +1050,8 @@ fn apply_delta(
         cache.file_details = old.file_details.lock().unwrap().clone();
     } else if reheader {
         run.compact.details_pending.store(true, Ordering::Release);
-    } else {
+    } else if !seeded {
+        // Desktop seeds already contain the locked generation’s index and details.
         let path = cache_file(&cache.key).ok_or("No disk cache")?;
         let _storage = cache_storage_lock().lock().map_err(RefreshError::Busy)?;
         cache = read_cache_at(&path, &cache.key, false)

@@ -4,7 +4,7 @@ use std::{env, fs};
 
 const HELP: &str = "Usage: cublet-cleaner [command]
   --mcp [--profile cleanup] [--allow-cleanup] [--shared-cache]
-      Start stdio MCP. Full profile by default. Execution requires --allow-cleanup.
+      Start stdio MCP. MCP v2 defaults to disk_inspect, disk_reclaim, job_status and (macOS) app_uninstall. Execution requires --allow-cleanup.
   --version, --mcp-version     Print the server version
   --skill                      Print the embedded guide
   --skill-path                 Locate the verified packaged Skill

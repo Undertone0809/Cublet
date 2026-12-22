@@ -21,7 +21,7 @@ test('connection prompt contains exact stdio executable and arguments', () => {
       assert.ok(lines.includes('transport: stdio'));
       assert.equal(JSON.parse(lines.find(line => line.startsWith('command: ')).slice(9)), executable);
       assert.deepEqual(JSON.parse(lines.find(line => line.startsWith('args: ')).slice(6)), connection.args);
-      assert.match(connection.prompt, /storage_status, scan, cleanup_preview, and search_applications|storage_status、scan、cleanup_preview 和 search_applications/);
+      assert.match(connection.prompt, /disk_inspect, disk_reclaim, app_uninstall, and job_status|disk_inspect、disk_reclaim、app_uninstall 和 job_status/);
       assert.match(connection.prompt, /update its args to match|请将 args 更新为以上配置/);
       assert.match(connection.prompt, /omits --allow-cleanup|省略了 --allow-cleanup/);
     }

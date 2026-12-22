@@ -225,7 +225,7 @@ unsafe fn errno_pointer() -> *mut libc::c_int {
 unsafe fn errno_pointer() -> *mut libc::c_int {
     libc::__errno_location()
 }
-fn names(
+pub(super) fn names(
     directory: &File,
     max: usize,
     started: Instant,

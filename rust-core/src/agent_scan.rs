@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const MAX_JOBS: usize = 32;
@@ -50,6 +50,7 @@ struct Job {
     id: String,
     sequence: u64,
     path: Option<String>,
+    overlap_root: OnceLock<Option<PathBuf>>,
     allow_protected: bool,
     mode: Option<String>,
     status: String,
@@ -61,6 +62,15 @@ struct Job {
     cache_error: Option<String>,
 }
 impl Job {
+    fn comparison_root(&self) -> Option<&Path> {
+        self.overlap_root
+            .get_or_init(|| self.path.as_deref().map(|p| overlap_key(Path::new(p))))
+            .as_deref()
+    }
+    fn overlaps(&self, cleanup: &Path) -> bool {
+        self.comparison_root()
+            .is_none_or(|root| paths_overlap(root, cleanup))
+    }
     fn terminal(&self) -> bool {
         matches!(self.status.as_str(), "complete" | "cancelled" | "failed")
     }
@@ -119,7 +129,7 @@ impl AgentScanSession {
         )
     }
     /// Always schedules a fresh audit for a new scope. `refresh=false` also reuses
-    /// its completed session job. An active same-scope request always reuses it.
+    /// its completed session job. Only share an active audit until cancellation begins.
     pub fn scan(
         &self,
         path: Option<String>,
@@ -143,13 +153,17 @@ impl AgentScanSession {
         {
             let active = active.lock().map_err(|_| "Agent scan job unavailable")?;
             if !active.terminal() {
-                if active.path == path && active.allow_protected == allow_protected {
+                if active.path != path || active.allow_protected != allow_protected {
+                    return Err(format!(
+                        "A scan is active for another scope (job {}); poll or cancel it first",
+                        active.id
+                    ));
+                }
+                if !active.cancel_requested {
                     return Ok(job_value(&active, 0, MAX_PAGE));
                 }
-                return Err(format!(
-                    "A scan is active for another scope (job {}); poll or cancel it first",
-                    active.id
-                ));
+                // The serial worker holds its lease through cancellation. Queue
+                // a distinct generation without blocking the inspection thread.
             }
         }
         if !refresh {
@@ -192,14 +206,68 @@ impl AgentScanSession {
             .map(|(_, snapshot)| snapshot);
         self.schedule(&mut registry, path, allow_protected, mode, baseline)
     }
-    fn schedule(
+    // Keep cached results addressable by browse, growth and job_status without
+    // taking the active audit slot or launching a worker.
+    pub(crate) fn attach_cached(
+        &self,
+        path: Option<String>,
+        allow_protected: bool,
+        scan: DiskScan,
+    ) -> Result<Option<String>, String> {
+        if !reusable(&scan) {
+            return Ok(None);
+        }
+        let path = normalized_path(path)?;
+        let mut registry = self
+            .inner
+            .registry
+            .lock()
+            .map_err(|_| "Agent scan registry unavailable")?;
+        for job in registry.jobs.values() {
+            let job = job.lock().map_err(|_| "Agent scan job unavailable")?;
+            if job
+                .current
+                .as_ref()
+                .is_some_and(|s| s.scan_id == scan.scan_id)
+            {
+                if job.invalidated {
+                    return Ok(None);
+                }
+                if job.path == path
+                    && job.allow_protected == allow_protected
+                    && job.status == "complete"
+                    && job.current.as_ref().is_some_and(|s| s.cache_hit)
+                {
+                    return Ok(Some(job.id.clone()));
+                }
+            }
+        }
+        let (id, _) = self.register(
+            &mut registry,
+            path,
+            allow_protected,
+            None,
+            None,
+            Some(Arc::new(scan)),
+        )?;
+        Ok(Some(id))
+    }
+
+    pub(crate) fn display_snapshot(&self, id: &str) -> Result<Option<Arc<DiskScan>>, String> {
+        let job = self.job(id)?;
+        let job = job.lock().map_err(|_| "Agent scan job unavailable")?;
+        Ok(displayed(&job).cloned())
+    }
+
+    fn register(
         &self,
         registry: &mut Registry,
         path: Option<String>,
         allow_protected: bool,
         mode: Option<String>,
         baseline: Option<Arc<DiskScan>>,
-    ) -> Result<Value, String> {
+        current: Option<Arc<DiskScan>>,
+    ) -> Result<(String, Arc<Mutex<Job>>), String> {
         while registry.jobs.len() >= MAX_JOBS {
             let oldest = registry
                 .jobs
@@ -223,17 +291,35 @@ impl AgentScanSession {
             id: id.clone(),
             sequence,
             path,
+            overlap_root: OnceLock::new(),
             allow_protected,
             mode,
-            status: "loadingCache".into(),
+            status: if current.is_some() {
+                "complete"
+            } else {
+                "loadingCache"
+            }
+            .into(),
             baseline,
-            current: None,
+            current,
             cancel_requested: false,
             invalidated: false,
             error: None,
             cache_error: None,
         }));
         registry.jobs.insert(id.clone(), job.clone());
+        Ok((id, job))
+    }
+
+    fn schedule(
+        &self,
+        registry: &mut Registry,
+        path: Option<String>,
+        allow_protected: bool,
+        mode: Option<String>,
+        baseline: Option<Arc<DiskScan>>,
+    ) -> Result<Value, String> {
+        let (id, job) = self.register(registry, path, allow_protected, mode, baseline, None)?;
         registry.active = Some(id.clone());
         let inner = self.inner.clone();
         let worker_job = job.clone();
@@ -342,6 +428,18 @@ impl AgentScanSession {
         value["measurementNote"] = json!("This lists current filesystem names; snapshot measurements can precede a cleanup or active audit.");
         Ok(value)
     }
+    pub(crate) fn comparison(
+        &self,
+        job_id: &str,
+        path: Option<String>,
+        baseline_id: Option<String>,
+    ) -> Result<macdisk::DiskScanComparison, String> {
+        let id = self
+            .source(job_id, Some("current".into()))
+            .or_else(|_| self.source(job_id, Some("baseline".into())))?;
+        macdisk::get_disk_scan_comparison_with_baseline(id, path, baseline_id)
+    }
+
     pub fn growth(
         &self,
         job_id: &str,
@@ -350,10 +448,7 @@ impl AgentScanSession {
         offset: usize,
         limit: usize,
     ) -> Result<Value, String> {
-        let id = self
-            .source(job_id, Some("current".into()))
-            .or_else(|_| self.source(job_id, Some("baseline".into())))?;
-        let comparison = macdisk::get_disk_scan_comparison_with_baseline(id, path, baseline_id)?;
+        let comparison = self.comparison(job_id, path, baseline_id)?;
         let mut value = serde_json::to_value(comparison).map_err(|e| e.to_string())?;
         paginate_field(&mut value, "entries", offset, limit);
         let job = self.job(job_id)?;
@@ -373,6 +468,7 @@ impl AgentScanSession {
     /// audit over a half-completed mutation and never waits for cancellation I/O.
     pub fn invalidate_for_cleanup(&self, path: &str) -> Result<Value, String> {
         let path = normalized_path(Some(path.into()))?.unwrap();
+        let cleanup = overlap_key(Path::new(&path));
         let registry = self
             .inner
             .registry
@@ -381,7 +477,7 @@ impl AgentScanSession {
         let mut affected = Vec::new();
         for job in registry.jobs.values() {
             let mut job = job.lock().map_err(|_| "Agent scan job unavailable")?;
-            if overlaps(job.path.as_deref(), &path) {
+            if job.overlaps(&cleanup) {
                 // A completed current snapshot captured BEFORE the mutation is a
                 // valid historical baseline. An unfinished audit is not one.
                 if !job.invalidated && job.current.as_ref().is_some_and(|s| reusable(s)) {
@@ -404,6 +500,7 @@ impl AgentScanSession {
     /// join durable publication, so a mixed measurement cannot enter history.
     pub fn settle_before_cleanup(&self, path: &str) -> Result<Value, String> {
         let mut result = self.invalidate_for_cleanup(path)?;
+        let cleanup = overlap_key(Path::new(path));
         let deadline = Instant::now() + Duration::from_secs(15);
         let mut requested = HashSet::new();
         loop {
@@ -419,7 +516,7 @@ impl AgentScanSession {
             for job in jobs {
                 let (native, terminal) = {
                     let job = job.lock().map_err(|_| "Agent scan job unavailable")?;
-                    if !overlaps(job.path.as_deref(), path) {
+                    if !job.overlaps(&cleanup) {
                         continue;
                     }
                     (
@@ -465,6 +562,7 @@ impl AgentScanSession {
     /// audit waits for their cancellation and preserves the pre-mutation baseline.
     pub fn refresh_after_cleanup(&self, path: &str) -> Result<Value, String> {
         let path = normalized_path(Some(path.into()))?.unwrap();
+        let cleanup = overlap_key(Path::new(&path));
         let mut registry = self
             .inner
             .registry
@@ -478,7 +576,7 @@ impl AgentScanSession {
         let mut affected = Vec::new();
         for job in registry.jobs.values() {
             let mut job = job.lock().map_err(|_| "Agent scan job unavailable")?;
-            if overlaps(job.path.as_deref(), &path) {
+            if job.overlaps(&cleanup) {
                 if !job.invalidated && job.current.as_ref().is_some_and(|s| reusable(s)) {
                     job.baseline = job.current.clone();
                 }
@@ -490,9 +588,8 @@ impl AgentScanSession {
                 affected.push(job.id.clone());
                 if job.sequence >= sequence
                     && job
-                        .path
-                        .as_deref()
-                        .is_none_or(|scope| Path::new(&path).starts_with(scope))
+                        .comparison_root()
+                        .is_none_or(|scope| cleanup.starts_with(scope))
                 {
                     sequence = job.sequence;
                     // Keep an enclosing scope/policy so history is comparable.
@@ -662,14 +759,14 @@ fn audit(inner: &Inner, job: &Mutex<Job>) -> Result<(), String> {
         }
     }
 }
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis()
         .min(u64::MAX as u128) as u64
 }
-fn reusable(scan: &DiskScan) -> bool {
+pub(crate) fn reusable(scan: &DiskScan) -> bool {
     scan.status == "complete" && !matches!(scan.freshness.as_str(), "partial" | "updating")
 }
 fn displayed(job: &Job) -> Option<&Arc<DiskScan>> {
@@ -693,10 +790,33 @@ fn normalized_path(path: Option<String>) -> Result<Option<String>, String> {
     })
     .transpose()
 }
-fn overlaps(scope: Option<&str>, path: &str) -> bool {
-    scope.is_none_or(|scope| {
-        Path::new(scope).starts_with(path) || Path::new(path).starts_with(scope)
-    })
+// Comparison only. Never use this key to open, authorize or delete a path.
+pub(crate) fn overlap_key(path: &Path) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        // A cleanup may already have removed the leaf. Resolve the surviving
+        // parent where possible, then handle missing system aliases lexically.
+        let mut key = std::fs::canonicalize(path)
+            .or_else(|error| match (path.parent(), path.file_name()) {
+                (Some(parent), Some(name)) => std::fs::canonicalize(parent).map(|p| p.join(name)),
+                _ => Err(error),
+            })
+            .unwrap_or_else(|_| path.components().collect());
+        key.as_mut_os_str().make_ascii_lowercase();
+        if ["/tmp", "/var", "/etc"]
+            .iter()
+            .any(|alias| key.starts_with(alias))
+        {
+            return Path::new("/private").join(key.strip_prefix("/").unwrap());
+        }
+        key
+    }
+    #[cfg(not(target_os = "macos"))]
+    path.components().collect()
+}
+
+pub(crate) fn paths_overlap(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
 }
 fn job_value(job: &Job, offset: usize, limit: usize) -> Value {
     json!({"jobId": job.id, "status": job.status, "path": job.path, "allowProtected": job.allow_protected,
@@ -753,6 +873,7 @@ mod tests {
         loads: AtomicUsize,
         starts: AtomicUsize,
         cancels: AtomicUsize,
+        cancel_gate: Mutex<()>,
         loading: AtomicBool,
         finish: AtomicBool,
         cancelled: AtomicBool,
@@ -766,6 +887,7 @@ mod tests {
                 loads: AtomicUsize::new(0),
                 starts: AtomicUsize::new(0),
                 cancels: AtomicUsize::new(0),
+                cancel_gate: Mutex::new(()),
                 loading: AtomicBool::new(false),
                 finish: AtomicBool::new(false),
                 cancelled: AtomicBool::new(false),
@@ -816,6 +938,7 @@ mod tests {
             ))
         }
         fn cancel(&self, id: String) -> Result<DiskScan, String> {
+            let _gate = self.cancel_gate.lock().unwrap();
             self.cancels.fetch_add(1, Ordering::SeqCst);
             self.cancelled.store(true, Ordering::SeqCst);
             Ok(fixture(&id, "cancelled"))
@@ -841,6 +964,35 @@ mod tests {
             .into()
     }
     #[test]
+    fn attaching_a_cached_snapshot_never_schedules_an_audit() {
+        let backend = Fake::new(false);
+        let session = AgentScanSession::with_backend(backend.clone());
+        let path = Some("/fixture".to_owned());
+        let mut snapshot = fixture("persisted", "complete");
+        snapshot.cache_hit = true;
+        let id = session
+            .attach_cached(path.clone(), false, snapshot.clone())
+            .unwrap()
+            .unwrap();
+        assert_eq!(session.poll(&id, 0, 1).unwrap()["status"], "complete");
+        assert_eq!(
+            session.display_snapshot(&id).unwrap().unwrap().scan_id,
+            "persisted"
+        );
+        assert!(!session.has_background_work());
+        assert_eq!(backend.starts.load(Ordering::SeqCst), 0);
+        session.invalidate_for_cleanup("/fixture").unwrap();
+        assert!(session
+            .attach_cached(path.clone(), false, snapshot)
+            .unwrap()
+            .is_none());
+        assert!(session
+            .attach_cached(path, false, fixture("partial", "running"))
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
     fn slow_cache_does_not_block_request_poll_or_cancel_and_never_starts_cancelled_job() {
         let fake = Fake::new(true);
         fake.loading.store(true, Ordering::SeqCst);
@@ -860,6 +1012,29 @@ mod tests {
             assert_eq!(state["baseline"]["freshness"], "historical");
         }
     }
+    #[test]
+    fn immediate_same_scope_retry_queues_behind_cancelling_audit() {
+        let fake = Fake::new(false);
+        let session = AgentScanSession::with_backend(fake.clone());
+        let first = request(&session, true);
+        wait(&session, &first, |s| s["status"] == "running");
+        // Hold native cancellation open so this cannot pass by racing a fast exit.
+        let gate = fake.cancel_gate.lock().unwrap();
+        assert_eq!(session.cancel(&first).unwrap()["status"], "cancelling");
+        let retry = request(&session, true);
+        assert_ne!(retry, first);
+        assert_eq!(request(&session, true), retry);
+        assert_eq!(fake.starts.load(Ordering::SeqCst), 1);
+        drop(gate);
+        wait(&session, &first, |s| s["status"] == "cancelled");
+        wait(&session, &retry, |s| s["status"] == "running");
+        fake.finish.store(true, Ordering::SeqCst);
+        let done = wait(&session, &retry, |s| s["status"] == "complete");
+        assert_eq!(done["cancelRequested"], false);
+        assert_eq!(fake.starts.load(Ordering::SeqCst), 2);
+        assert_eq!(fake.cancels.load(Ordering::SeqCst), 1);
+    }
+
     #[test]
     fn cached_baseline_survives_dedup_cancellation_and_next_explicit_audit() {
         let fake = Fake::new(true);
@@ -946,6 +1121,28 @@ mod tests {
         assert_eq!(result["baseline"]["scanId"], "old-cached");
         assert_eq!(result["displaySource"], "current");
     }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cleanup_invalidates_case_and_tmp_aliases_at_component_boundaries() {
+        let session = AgentScanSession::with_backend(Fake::new(false));
+        let id = session
+            .attach_cached(
+                Some("/tmp/Cublet-Alias/Projects".into()),
+                true,
+                fixture("alias", "complete"),
+            )
+            .unwrap()
+            .unwrap();
+        session
+            .invalidate_for_cleanup("/private/tmp/cublet-alias/projects2")
+            .unwrap();
+        assert_eq!(session.poll(&id, 0, 1).unwrap()["invalidated"], false);
+        session
+            .settle_before_cleanup("/private/tmp/cublet-alias/projects/target")
+            .unwrap();
+        assert_eq!(session.poll(&id, 0, 1).unwrap()["invalidated"], true);
+    }
+
     #[test]
     fn cleanup_barrier_waits_until_prior_generation_is_terminal() {
         let fake = Fake::new(true);

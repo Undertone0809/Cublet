@@ -1766,12 +1766,24 @@ impl ApplicationSession {
         absent(&entry.path)
     }
 
+    #[cfg(test)]
     pub(crate) fn execute(
         &mut self,
         id: &str,
         ids: Vec<String>,
         mode: Mode,
         confirmed: bool,
+    ) -> Result<Value> {
+        self.execute_with_barrier(id, ids, mode, confirmed, |_| Ok(()))
+    }
+
+    pub(crate) fn execute_with_barrier(
+        &mut self,
+        id: &str,
+        ids: Vec<String>,
+        mode: Mode,
+        confirmed: bool,
+        before_remove: impl FnOnce(Vec<&Path>) -> Result<()>,
     ) -> Result<Value> {
         if !confirmed {
             return Err("Confirm the exact items and cleanup disposition".into());
@@ -1794,20 +1806,24 @@ impl ApplicationSession {
             .position(|p| p.id == id)
             .ok_or("卸载预览已失效，请重新预览")?;
         let plan = &self.plans[index];
-        if selected.is_empty()
-            || ids.len() != selected.len()
-            || plan
-                .groups
-                .iter()
-                .flat_map(Group::entries)
-                .filter(|e| selected.contains(&e.id))
-                .count()
-                != selected.len()
-        {
+        let paths: Vec<_> = plan
+            .groups
+            .iter()
+            .flat_map(Group::entries)
+            .filter(|e| selected.contains(&e.id))
+            .map(|e| e.path.as_path())
+            .collect();
+        if selected.is_empty() || ids.len() != selected.len() || paths.len() != selected.len() {
             return Err("请选择预览中的项目".into());
         }
+        // Resolve paths from the validated plan only. Receipt replays never
+        // reach the barrier, and a failed barrier leaves the preview usable.
+        before_remove(paths)?;
         let policy = self.policy()?;
         let plan = self.plans.remove(index).unwrap();
+        if plan.created.elapsed() >= TTL {
+            return Err("卸载预览已失效，请重新预览".into());
+        }
         if policy.mode != mode
             || plan.policy.mode != mode
             || plan.policy.revision != policy.revision
@@ -1891,12 +1907,12 @@ struct Fixture {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::os::unix::fs::{symlink, PermissionsExt};
 
     const ID: &str = "org.cublet.trackb.fixture";
-    struct Temp(PathBuf);
+    pub(crate) struct Temp(PathBuf);
     impl Drop for Temp {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
@@ -1922,7 +1938,7 @@ mod tests {
         )
         .unwrap();
     }
-    fn fixture(mode: Mode) -> (Temp, ApplicationSession, PathBuf) {
+    pub(crate) fn fixture(mode: Mode) -> (Temp, ApplicationSession, PathBuf) {
         let root = std::env::temp_dir()
             .canonicalize()
             .unwrap()
@@ -2172,6 +2188,31 @@ mod tests {
             "{r}"
         );
         assert_eq!(fs::read_to_string(data).unwrap(), "changed contents");
+    }
+
+    #[test]
+    fn failed_scan_barrier_preserves_uninstall_preview_and_selected_paths() {
+        let (_root, mut session, app) = fixture(Mode::Permanent);
+        let data = cache(&session);
+        let plan = session.preview(vec![app.clone()], None).unwrap();
+        let err = session
+            .execute_with_barrier(
+                plan["planId"].as_str().unwrap(),
+                vec![plan["items"][0]["id"].as_str().unwrap().into()],
+                Mode::Permanent,
+                true,
+                |paths| {
+                    assert_eq!(paths, [app.as_path()]);
+                    Err("scan still running".into())
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err, "scan still running");
+        assert!(app.exists() && data.exists());
+        assert_eq!(
+            execute(&mut session, &plan)["movedPaths"],
+            json!([app, data])
+        );
     }
 
     #[test]

@@ -1,5 +1,15 @@
 # Cublet changelog
 
+## 0.8.0 · 2026-12-22
+
+- **MCP v2: 4-tool intent-compiled synchronous protocol**: Replace the 16-tool asynchronous polling surface with 4 intent-level tools (`disk_inspect`, `disk_reclaim`, `app_uninstall`, `job_status`) under `--mcp [--allow-cleanup]` (and 2 tools under `--profile cleanup`). Inline synchronous waits (`waitMs` default 15 s, max 60 s, non-blocking `0` still supported), removal of duplicate `structuredContent` serialization, and compact relative-path payloads shrink `tools/list` schema overhead by 66% (10,108 B → 3,479 B) and cut real-world MCP wire payloads by 62×–490×.
+- **Native guarded L1 ecosystem cleaners (13 providers) & Darwin `libproc` activity guard**: Expand `disk_reclaim` beyond Rust `target/` and Go build caches to cover verified rebuildable developer caches (`xcode_derived_data`, `homebrew_cache`, `cargo_cache` `.crate` tarballs, `npm_cache`, `pnpm_cache`, `yarn_cache`, `bun_cache`, `pip_cache`, `uv_cache`, `cocoapods_cache`, `gradle_cache`). Replace repeated global `lsof` invocations with a native parallel Darwin `libproc` check covering open vnode descriptors, process working/root directories, and memory-mapped files (~83 ms idle check), paired with interpreter-hosted package-manager detection (`python`/`node`/`java`/`ruby`), Git tracked-file provenance verification, and persisted cross-process cleanup freshness boundaries.
+- **Instant smart-cached triage & Desktop warm-start reuse**: Default `disk_inspect` reuses recent large-tree indexes (including read-only warm-start from the Desktop app's `CUBT v1` cache when available and fresher than the latest cleanup/uninstall boundary) and indexes fixed L1 cache roots in milliseconds. On an 8.71M-file real Mac Home (Apple M4 Pro, macOS 26.6.2, APFS), live triage completes in ~1.2 s with a 5.4 KB payload (vs 2.63 MB in 0.7.2).
+- **Ultra-Lean `cublet` Agent Skill v3 & verified RSI benchmarks**: Streamline the bundled `cublet` Skill from ~7.9 KB to ~3.3 KB with 24/24 (100%) query-routing accuracy. Across real APFS multi-stack and 8.71M-file host evaluations in Codex, MCP v2 + Skill v3 reduces typical tasks from 35–78 MCP calls to **1 MCP call**, cuts tokens by **4.8×–8.7× vs v0.7.2** and **1.5×–2.1× vs bare shell**, and completes real Mac Home read-only audits in **35.4 s–43.9 s** where bare shell hits the 240 s timeout. (On small 12k–100k file fixtures where `du` finishes in ~1.5 s on NVMe, end-to-end agent latency remains bounded by LLM reasoning turns at 1.2×–1.6× faster than bare shell.)
+- **Desktop GUI & CLI**: Update AI Connections guidance copy for the 4-tool MCP v2 surface while keeping Desktop GUI IPC and standalone CLI commands (`--install-skill`, `--print-config`, `--doctor`, `--set-disposition`) unchanged.
+
+Available for Apple Silicon and Intel Macs running macOS 13 or later (both Desktop App and standalone MCP kernel).
+
 ## 0.7.2 · 2026-12-16
 
 - Open **Feedback** from the sidebar or Settings to report a bug or performance issue, request a feature, ask a question, or share other feedback. Attach up to five optional screenshots and track submissions from this device in **My feedback**.

@@ -514,7 +514,7 @@ fn unrelated_unlinked_cwd(
     // A still-existing symlink/case-folded prefix can resolve under the owner
     // even though the full kernel path now returns ENOENT. Inspect identities
     // as well as spellings in case canonicalization preserves a filesystem alias.
-    let Ok(resolved) = resolve_operand(path, started, provenance) else {
+    let Ok((resolved, false)) = resolve_operand(path, started, provenance) else {
         return false;
     };
     if resolved.starts_with(&provenance.owner) {
@@ -636,7 +636,7 @@ fn evaluate(
             // unrelated flags). Absolute operands still get physical checks.
             continue;
         };
-        let resolved = match resolve_operand(&joined, started, provenance) {
+        let (resolved, impossible_path) = match resolve_operand(&joined, started, provenance) {
             Ok(resolved) => resolved,
             Err(error) if exclude_non_path_token(provenance, project_cwd, raw, &error) => {
                 observation.non_path_tokens_excluded += 1;
@@ -651,7 +651,11 @@ fn evaluate(
                 )))
             }
         };
-        observation.path_operands += 1;
+        if impossible_path {
+            observation.non_path_tokens_excluded += 1;
+        } else {
+            observation.path_operands += 1;
+        }
         if provenance.references(&resolved)
             || (cwd.is_none() && resolved.starts_with(&provenance.owner))
         {
@@ -715,7 +719,7 @@ fn resolve_operand(
     path: &Path,
     started: Instant,
     provenance: &Provenance,
-) -> Result<PathBuf, OperandFailure> {
+) -> Result<(PathBuf, bool), OperandFailure> {
     // Native macOS filesystems reject ill-formed UTF-8 components (EILSEQ).
     // Keep these raw bytes for inspection, but never infer a clean path from a
     // failed or lossy conversion. Other platforms may support byte filenames.
@@ -729,6 +733,7 @@ fn resolve_operand(
     }
     let mut resolved = PathBuf::new();
     let mut cache_prefix_seen = false;
+    let mut impossible_path = false;
     for component in path.components() {
         if started.elapsed() > INSPECTION_TIME {
             return Err(OperandFailure::stage(
@@ -757,6 +762,18 @@ fn resolve_operand(
                         cache_prefix_seen |= provenance.references(&resolved);
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error)
+                        if !cache_prefix_seen
+                            && matches!(
+                                error.raw_os_error(),
+                                Some(libc::ENAMETOOLONG | libc::ENOTDIR)
+                            ) =>
+                    {
+                        // No suffix can make this component traversable. Keep the
+                        // prefix for the caller's opaque argument checks.
+                        impossible_path = true;
+                        break;
+                    }
                     Err(error) => {
                         return Err(OperandFailure::io(
                             "operand_component_metadata",
@@ -774,7 +791,7 @@ fn resolve_operand(
             }
         }
     }
-    Ok(resolved)
+    Ok((resolved, impossible_path))
 }
 
 /// KERN_PROCARGS2 carries argc, executable path, NUL padding, argv and possibly
@@ -849,6 +866,20 @@ fn missing_vnode(vnode: &libc::vnode_info) -> bool {
         )
     };
     rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT)
+}
+
+/// Retrieve argv with its actual token boundaries for interpreter-hosted tools.
+#[cfg(target_os = "macos")]
+pub(super) fn interpreter_argv(pid: i32) -> Result<Vec<OsString>, String> {
+    let mut native = Native::new().map_err(|e| e.message)?;
+    match native.argv(pid) {
+        // parse_procargs prepends the kernel executable before argv[0].
+        Ok(tokens) => Ok(tokens.into_iter().skip(1).collect()),
+        Err(InspectError::Gone) => Ok(Vec::new()),
+        Err(_) => Err(format!(
+            "Interpreter argument inspection unavailable for pid={pid}"
+        )),
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -1315,36 +1346,20 @@ mod tests {
     }
 
     #[test]
-    fn non_path_errors_are_excluded_only_outside_owner_and_without_cache_provenance() {
+    fn impossible_components_stop_only_before_physical_cache_prefix() {
         let f = Fixture::new();
         let outside = Fixture::new();
-        let long = vec![b'x'; 300];
-        let observed = run(&f, &outside.0, &[b"consumer", &long]).unwrap();
-        assert_eq!(observed.non_path_tokens_excluded, 1);
+        let long = format!("{}/suffix", "x".repeat(943));
+        for cwd in [&outside.0, &f.0] {
+            let observed = run(&f, cwd, &[b"consumer", long.as_bytes()]).unwrap();
+            assert_eq!(observed.non_path_tokens_excluded, 1);
+            fs::write(cwd.join("ordinary-file"), b"ordinary file").unwrap();
+            let observed = run(&f, cwd, &[b"consumer", b"ordinary-file/suffix"]).unwrap();
+            assert_eq!(observed.non_path_tokens_excluded, 1);
+        }
+        let selected_long = format!("target/{long}");
         assert_eq!(
-            disposition(run(&f, &f.0, &[b"consumer", &long])),
-            GuardDisposition::InspectionUnavailable
-        );
-        fs::write(outside.0.join("opaque-value"), b"ordinary file").unwrap();
-        let observed = run(&f, &outside.0, &[b"consumer", b"opaque-value/suffix"]).unwrap();
-        assert_eq!(observed.non_path_tokens_excluded, 1);
-        fs::write(f.0.join("ordinary-file"), b"ordinary file").unwrap();
-        let owner_hint = f.0.join("ordinary-file/suffix");
-        assert_eq!(
-            disposition(run(
-                &f,
-                &outside.0,
-                &[b"consumer", owner_hint.as_os_str().as_bytes()]
-            )),
-            GuardDisposition::InspectionUnavailable
-        );
-        fs::write(outside.0.join("target/non-directory"), b"ordinary file").unwrap();
-        assert_eq!(
-            disposition(run(
-                &f,
-                &outside.0,
-                &[b"consumer", b"target/non-directory/suffix"]
-            )),
+            disposition(run(&f, &f.0, &[b"consumer", selected_long.as_bytes()])),
             GuardDisposition::InspectionUnavailable
         );
         let selected_hint = f.0.join("target/debug/deps/input.o/suffix");
@@ -2179,7 +2194,7 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn native_unopened_helper_relative_operand_and_unrelated_control() {
+    fn native_check_ignores_long_argument_but_detects_unopened_relative_operand() {
         use std::process::{Child, Command, Stdio};
         struct OwnedChild(Child);
         impl Drop for OwnedChild {
@@ -2189,13 +2204,15 @@ mod tests {
             }
         }
         let f = Fixture::new();
+        let long = format!("{}/suffix", "x".repeat(943));
+        assert_eq!(long.len(), 950);
         for (arg, expected_active) in [
             ("target/debug/deps/input.o", true),
             ("unrelated.txt", false),
         ] {
             let mut child = OwnedChild(
                 Command::new("/usr/bin/python3")
-                    .args(["-c", "import sys; sys.stdin.read()", arg])
+                    .args(["-c", "import sys; sys.stdin.read()", &long, arg])
                     .current_dir(&f.0)
                     .stdin(Stdio::piped())
                     .stdout(Stdio::null())
@@ -2221,7 +2238,7 @@ mod tests {
             }
             let uid = unsafe { libc::getuid() };
             let ps = format!("{pid} {uid} {uid} {uid} helper\n");
-            let result = inspect(&f.provenance(), ps.as_bytes(), &mut native);
+            let result = check("rust_target", &f.0.join("target"), ps.as_bytes());
             if expected_active {
                 assert_eq!(disposition(result), GuardDisposition::ObservedActive);
             } else {

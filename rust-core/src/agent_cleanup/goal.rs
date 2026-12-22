@@ -70,7 +70,7 @@ impl CargoChildProbes {
         Ok(candidate)
     }
 }
-fn pruned_discovery_name(name: &OsStr) -> bool {
+pub(super) fn pruned_discovery_name(name: &OsStr) -> bool {
     matches!(
         name.to_str(),
         Some(
@@ -104,6 +104,18 @@ fn discovery_depth(scope: &Path, path: &Path) -> Option<usize> {
         .components()
         .all(|c| matches!(c, Component::Normal(_)))
         .then(|| relative.components().count())
+}
+
+// Containers authorize discovery only. A project scope also owns its consumers.
+pub(super) fn project_scope(scope: &Path, dir: &File) -> Result<Option<PathBuf>, String> {
+    for name in ["Cargo.toml", "go.mod", "go.work", ".git"] {
+        match stat_child_io(dir, OsStr::new(name)) {
+            Ok(_) => return Ok(Some(scope.to_owned())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Ok(None)
 }
 
 impl AgentCleanup {
@@ -236,9 +248,6 @@ impl AgentCleanup {
             value = budget_receipt(&value);
         }
         Ok(value)
-    }
-    pub(crate) fn budget_goal_receipt(value: &Value) -> Value {
-        budget_receipt(value)
     }
     fn publish_goal(&self, operation: &str, receipt: &mut Value) {
         completion_contract(receipt);
@@ -408,7 +417,7 @@ impl AgentCleanup {
                         ExecutionContext {
                             started: Some(started),
                             locks_held: true,
-                            authorization_scope: Some(scope.clone()),
+                            authorization_scope: project_scope(&scope, &handle)?,
                             parent_goal: Some(operation.to_owned()),
                             goal: Some(goal.clone()),
                         },
@@ -1852,6 +1861,68 @@ mod tests {
         }
     }
     #[test]
+    fn container_skips_unrelated_consumers_but_checks_owner() {
+        let f = Owned::new(0);
+        let scope = f.root.join("projects");
+        let project = scope.join("old-api");
+        let rust = project.join("target/debug/deps/old.o");
+        let go = scope
+            .join("go-build/ab")
+            .join(format!("ab{}-d", "1".repeat(62)));
+        for file in [&rust, &go] {
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, b"artifact").unwrap();
+        }
+        fs::write(
+            project.join("Cargo.toml"),
+            b"[package]\nname='old'\nversion='0.1.0'",
+        )
+        .unwrap();
+        fs::write(scope.join("go-build/trim.txt"), b"0").unwrap();
+        fs::create_dir_all(scope.join("web-app/node_modules")).unwrap();
+        let vault = scope.join("private-vault");
+        fs::create_dir(&vault).unwrap();
+        let run = |blocked: &Path| {
+            fs::set_permissions(blocked, fs::Permissions::from_mode(0)).unwrap();
+            let goal = f
+                .service
+                .reclaim_with_before(
+                    &json!({"providers":["rust_target","go_build_cache"],"scope":scope,"targetAvailableBytes":f.unattainable(),"waitMs":0}),
+                    || Ok(()),
+                )
+                .unwrap();
+            let result = f.wait(goal["operationId"].as_str().unwrap());
+            fs::set_permissions(blocked, fs::Permissions::from_mode(0o700)).unwrap();
+            result
+        };
+        let result = run(&vault);
+        assert_eq!(result["deletedFiles"], 2, "{result}");
+        assert!(!rust.exists() && !go.exists());
+        fs::write(&rust, b"new").unwrap();
+        let internal = project.join("private");
+        fs::create_dir(&internal).unwrap();
+        let result = run(&internal);
+        assert_eq!(result["deletedFiles"], 0, "{result}");
+        assert!(rust.exists());
+
+        // The MCP batch compiler must preserve the same owner boundary.
+        fs::write(&go, b"new").unwrap();
+        fs::set_permissions(&vault, fs::Permissions::from_mode(0)).unwrap();
+        let cancel = AtomicBool::new(false);
+        let preview = f.service.reclaim(&json!({"scope":scope}), &cancel).unwrap();
+        assert_eq!(preview["targets"].as_array().unwrap().len(), 2);
+        assert_eq!(fs::read(&rust).unwrap(), b"new");
+        assert_eq!(fs::read(&go).unwrap(), b"new");
+        let result = f
+            .service
+            .reclaim(&json!({"scope":scope,"mode":"execute"}), &cancel)
+            .unwrap();
+        fs::set_permissions(&vault, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(result["deletedFiles"], 2, "{result}");
+        assert!(!rust.exists() && !go.exists());
+    }
+
+    #[test]
     fn node_modules_ocean_does_not_exhaust_discovery_or_hide_sibling_rust_target() {
         let f = Owned::new(1);
         let ocean = f.root.join("node_modules");
@@ -3209,25 +3280,9 @@ version='0.0.0'
             .unwrap();
         let result = f.wait(response["operationId"].as_str().unwrap());
         assert_eq!(result["deletedFiles"], 0, "{result}");
-        if super::super::ps_denied_by_test_environment() {
-            assert_eq!(result["coverage"]["protectedCandidates"], 0, "{result}");
-            assert_eq!(
-                result["protectionEvidence"]["references"]["unavailableChildren"], 1,
-                "{result}"
-            );
-            assert!(
-                result["errors"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|error| error
-                        .as_str()
-                        .is_some_and(|error| error.contains("Operation not permitted"))),
-                "{result}"
-            );
-        } else {
-            assert_eq!(result["coverage"]["protectedCandidates"], 1, "{result}");
-        }
+        // Open descriptors are checked before the command inventory, even
+        // when the host denies /bin/ps.
+        assert_eq!(result["coverage"]["protectedCandidates"], 1, "{result}");
         assert_eq!(result["protectionEvidence"]["execution"]["notReached"], 1);
         assert_eq!(result["protectionEvidence"]["execution"]["gitInspected"], 0);
         assert_eq!(result["protectionEvidence"]["execution"]["noMarker"], 0);

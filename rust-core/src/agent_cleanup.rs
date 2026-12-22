@@ -2,6 +2,9 @@
 //!
 //! This module never derives deletion authority from a scan. Plans stay in this
 //! process; journals are evidence and recovery maps, never executable requests.
+mod batch;
+mod ecosystem;
+pub(crate) use batch::{fixed_cache_paths, kind as cache_kind, native_candidates};
 mod git;
 mod goal;
 mod incoming_refs;
@@ -37,6 +40,71 @@ const GUARD_INTERVAL: Duration = Duration::from_secs(2);
 #[cfg(test)]
 thread_local! {
     static TEST_GUARD_INTERVAL: std::cell::Cell<Duration> = const { std::cell::Cell::new(GUARD_INTERVAL) };
+}
+
+#[cfg(target_os = "macos")]
+fn check_open_paths(root: &Path) -> Result<(), GuardFailure> {
+    unsafe extern "C" {
+        fn cublet_darwin_open_path(root: *const libc::c_char, dev: u32) -> libc::c_int;
+    }
+    let root = root
+        .canonicalize()
+        .map_err(|e| format!("Open-path root unavailable; retained: {e}"))?;
+    let dev = root
+        .metadata()
+        .map_err(|e| format!("Open-path device unavailable; retained: {e}"))?
+        .dev();
+    let root = CString::new(root.as_os_str().as_bytes()).map_err(|_| "Invalid cache path")?;
+    // SAFETY: the canonical NUL-terminated path lives throughout this synchronous call.
+    match unsafe { cublet_darwin_open_path(root.as_ptr(), dev as u32) } {
+        0 => Ok(()),
+        1 => Err(GuardFailure {
+            disposition: GuardDisposition::ObservedActive,
+            message: "Live process has an open path in the selected cache; retained".into(),
+        }),
+        code => Err(format!(
+            "Open-path inspection failed; retained: {}",
+            std::io::Error::from_raw_os_error(-code)
+        )
+        .into()),
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn check_open_paths(root: &Path) -> Result<(), GuardFailure> {
+    let output = bounded_output(
+        Command::new("/usr/sbin/lsof").args(["-nP", "-Fpn"]),
+        Duration::from_secs(8),
+    )
+    .map_err(|e| format!("Open-path inspection failed; retained: {e}"))?;
+    if !output.status.success() || !output.stderr.is_empty() {
+        return Err(format!(
+            "Open-path inspection incomplete; retained: {}",
+            String::from_utf8_lossy(&output.stderr)
+                .chars()
+                .take(300)
+                .collect::<String>()
+        )
+        .into());
+    }
+    let mut own = false;
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        if let Some(pid) = line.strip_prefix('p') {
+            own = pid.parse::<u32>().ok() == Some(std::process::id());
+        }
+        if !own {
+            if let Some(path) = line.strip_prefix('n') {
+                if Path::new(path).starts_with(root) {
+                    return Err(GuardFailure {
+                        disposition: GuardDisposition::ObservedActive,
+                        message: "Live process has an open path in the selected cache; retained"
+                            .into(),
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1376,7 +1444,7 @@ impl AgentCleanup {
     fn execution_reference_check(
         &self,
         plan: &Plan,
-        authorization_scope: &Path,
+        authorization_scope: Option<&Path>,
         receipt: &mut Value,
     ) -> Result<incoming_refs::Snapshot, String> {
         receipt["referenceInspectionAttempts"] =
@@ -1388,8 +1456,7 @@ impl AgentCleanup {
             )) {
                 return Err("Selected cache namespace changed; remaining files retained".into());
             }
-            let snapshot =
-                incoming_refs::inspect(&plan.kind, &plan.root, Some(authorization_scope))?;
+            let snapshot = incoming_refs::inspect(&plan.kind, &plan.root, authorization_scope)?;
             self.execution_process_check(plan, receipt)?;
             snapshot.revalidate()?;
             let (_, current) = safe_root(&plan.root)?;
@@ -1437,23 +1504,7 @@ impl AgentCleanup {
                 .map(|_| process_refs::Observation::default())
                 .map_err(GuardFailure::from);
         }
-        // Inventory open paths first: the slower lsof must not age the PID
-        // snapshot used by native birth, cwd and argument inspection.
-        let output = bounded_output(
-            Command::new("/usr/sbin/lsof").args(["-nP", "-Fpn"]),
-            Duration::from_secs(8),
-        )
-        .map_err(|e| format!("Open-path inspection failed; retained: {e}"))?;
-        if !output.status.success() || !output.stderr.is_empty() {
-            return Err(format!(
-                "Open-path inspection incomplete; retained: {}",
-                String::from_utf8_lossy(&output.stderr)
-                    .chars()
-                    .take(300)
-                    .collect::<String>()
-            )
-            .into());
-        }
+        check_open_paths(root)?;
         let ps = bounded_output(
             ps_command()?.args(["-axww", "-o", "pid=,uid=,ruid=,svuid=,ucomm=,command="]),
             Duration::from_secs(3),
@@ -1478,24 +1529,6 @@ impl AgentCleanup {
                     disposition: GuardDisposition::ObservedActive,
                     message: "Live process command references the selected cache; retained".into(),
                 });
-            }
-        }
-        let mut own = false;
-        for line in String::from_utf8_lossy(&output.stdout).lines() {
-            if let Some(pid) = line.strip_prefix('p') {
-                own = pid.parse::<u32>().ok() == Some(std::process::id());
-            }
-            if !own {
-                if let Some(path) = line.strip_prefix('n') {
-                    if Path::new(path).starts_with(root) {
-                        return Err(GuardFailure {
-                            disposition: GuardDisposition::ObservedActive,
-                            message:
-                                "Live process has an open path in the selected cache; retained"
-                                    .into(),
-                        });
-                    }
-                }
             }
         }
         process_refs::check(kind, root, &ps.stdout)
@@ -1718,7 +1751,7 @@ impl AgentCleanup {
                 if timer_due || batch_due {
                     incoming_snapshot = Some(self.execution_reference_check(
                         plan,
-                        authorized_scope,
+                        context.authorization_scope.as_deref(),
                         &mut receipt,
                     )?);
                     check_budget(cancel, started, EXECUTE_SECONDS)?;
@@ -1925,13 +1958,6 @@ impl AgentCleanup {
         }
         drop(coordination);
         drop(mutation_lock);
-    }
-    /// Background verification waits for publication, mutation and audit lease
-    /// release; this method must never be called on the MCP request thread.
-    pub(crate) fn verification_publication_barrier(&self) -> Result<(), String> {
-        let guard = self.execution_lock(&AtomicBool::new(false), Instant::now())?;
-        drop(guard);
-        Ok(())
     }
     fn execution_lock(&self, cancel: &AtomicBool, started: Instant) -> Result<File, String> {
         let file = OpenOptions::new()
@@ -2264,6 +2290,37 @@ mod tests {
         assert!(target.join("debug/source/main.rs").exists());
         assert!(target.join("application-data/db").exists());
     }
+    #[test]
+    fn batch_reports_partial_rust_cleanup_with_retained_hard_link() {
+        let f = Fixture::new();
+        let target = f.target();
+        let ordinary = target.join("debug/deps/remove.o");
+        let shared = target.join("debug/deps/shared.o");
+        fs::write(&ordinary, b"remove").unwrap();
+        fs::write(&shared, b"keep").unwrap();
+        fs::hard_link(&shared, f.root.join("keep")).unwrap();
+        let result = f
+            .service(true)
+            .reclaim(
+                &json!({"scope":f.root, "paths":[target], "mode":"execute"}),
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        assert_eq!(result["state"], "partial", "{result}");
+        assert_eq!(result["deletedFiles"], 1);
+        assert_eq!(result["cleaned"][0]["p"], "target");
+        assert_eq!(result["retainedEntries"], 1);
+        assert_eq!(
+            result["retained"],
+            json!([{
+                "p":"target","provider":"rust_target","disposition":"partial",
+                "retainedEntries":1,"reason":"Shared hard link retained"
+            }])
+        );
+        assert!(!ordinary.exists());
+        assert_eq!(fs::read(shared).unwrap(), b"keep");
+    }
+
     #[test]
     fn actual_missing_and_permission_denied_staging_are_typed_retention_events() {
         struct RestoreDirectoryMode(PathBuf);
@@ -2803,11 +2860,23 @@ mod tests {
         *s.inner.process_guard.lock().unwrap() = None;
         let ps_denied = ps_denied_by_test_environment();
         if ps_denied {
+            // Even when the sandbox denies /bin/ps, libproc must see the idle cache.
+            check_open_paths(&target).unwrap();
+        }
+        #[cfg(target_os = "macos")]
+        let started = Instant::now();
+        if ps_denied {
             let failure = s.process_check_detail("rust_target", &target).unwrap_err();
             assert_eq!(failure.disposition, GuardDisposition::InspectionUnavailable);
             assert!(failure.message.contains("Operation not permitted"));
         } else {
             s.process_check(&target).unwrap();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let elapsed = started.elapsed();
+            println!("idle process_check_detail took {elapsed:?} (ps denied: {ps_denied})");
+            assert!(elapsed < Duration::from_millis(1000));
         }
         let mut child = Command::new("/bin/sleep")
             .arg("5")
@@ -2818,13 +2887,13 @@ mod tests {
         let _ = child.kill();
         let _ = child.wait();
         let failure = outcome.unwrap_err();
-        if ps_denied {
-            assert_eq!(failure.disposition, GuardDisposition::InspectionUnavailable);
-            assert!(failure.message.contains("Operation not permitted"));
-        } else {
-            assert_eq!(failure.disposition, GuardDisposition::ObservedActive);
-            assert!(failure.message.contains("open path"));
-        }
+        assert_eq!(
+            failure.disposition,
+            GuardDisposition::ObservedActive,
+            "{}",
+            failure.message
+        );
+        assert!(failure.message.contains("open path"));
     }
     #[test]
     fn coordination_runs_off_request_thread_and_cancel_precedes_mutation() {

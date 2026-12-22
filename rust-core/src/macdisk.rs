@@ -481,6 +481,9 @@ pub struct DiskScanComparison {
     pub current_updated_at_ms: u64,
     pub roots: Vec<String>,
     pub entries: Vec<DiskScanComparisonEntry>,
+    // Keep MCP growth leaders independent of the mixed desktop/RPC page.
+    #[serde(skip)]
+    pub(crate) growth_leaders: Vec<DiskScanComparisonEntry>,
     pub growth_bytes: u64,
     pub reduction_bytes: u64,
     pub net_bytes: i64,
@@ -890,7 +893,10 @@ fn cache_process_lock() -> Result<Option<fs::File>, String> {
     };
     cache_process_lock_at(&directory, false)
 }
-fn cache_process_lock_at(directory: &Path, read_only: bool) -> Result<Option<fs::File>, String> {
+pub(crate) fn cache_process_lock_at(
+    directory: &Path,
+    read_only: bool,
+) -> Result<Option<fs::File>, String> {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;
     if !read_only {
@@ -1049,7 +1055,7 @@ pub fn disk_overview() -> Result<DiskOverview, String> {
     })
 }
 #[cfg(unix)]
-fn filesystem_capacity(path: &Path) -> Result<(u64, u64), String> {
+pub(crate) fn filesystem_capacity(path: &Path) -> Result<(u64, u64), String> {
     use std::os::unix::ffi::OsStrExt;
     let path = std::ffi::CString::new(path.as_os_str().as_bytes())
         .map_err(|_| "Invalid filesystem capacity path")?;
@@ -1068,7 +1074,7 @@ fn filesystem_capacity(path: &Path) -> Result<(u64, u64), String> {
     ))
 }
 #[cfg(not(unix))]
-fn filesystem_capacity(path: &Path) -> Result<(u64, u64), String> {
+pub(crate) fn filesystem_capacity(path: &Path) -> Result<(u64, u64), String> {
     // df is a constant-time filesystem statistics query, never a tree walk.
     let output = crate::processes::bounded_output(
         Command::new("/bin/df").arg("-kP").arg(path),
@@ -1164,7 +1170,7 @@ fn parts_for_home(path: &Path) -> Vec<String> {
     }
     parts
 }
-fn protected_path(path: &Path) -> bool {
+pub(crate) fn protected_path(path: &Path) -> bool {
     home()
         .map(|h| protected_path_with_home(path, &h))
         .unwrap_or(true)
@@ -1173,6 +1179,23 @@ fn scope_excluded(run: &Run, path: &Path) -> bool {
     !run.allow_protected && protected_path(path)
 }
 const PERMISSION_MESSAGE: &str = "Skipped privacy-protected scope. Enable Full Disk Access in System Settings, then explicitly choose a full scan to include it.";
+// Keep the Desktop allowlist unchanged. Only MCP can opt in to these
+// additional roots, after the caller has resolved the two system temp aliases.
+fn agent_scan_root(path: &Path, allow_protected: bool) -> bool {
+    allow_protected
+        && AGENT_CACHE.get().is_some()
+        && (path == Path::new("/")
+            || [
+                "/private/tmp",
+                "/private/var/folders",
+                "/tmp",
+                "/var/folders",
+                "/System",
+                "/usr",
+            ]
+            .iter()
+            .any(|root| path.starts_with(root)))
+}
 fn validated_roots_with_options(
     path: Option<String>,
     allow_protected: bool,
@@ -1220,7 +1243,9 @@ fn validated_roots_with_options(
         PathBuf::from("/Library"),
         PathBuf::from("/System/Volumes/Data"),
     ]);
-    if !allowed.iter().any(|root| canonical.starts_with(root)) {
+    if !allowed.iter().any(|root| canonical.starts_with(root))
+        && !agent_scan_root(&canonical, allow_protected)
+    {
         return Err(
             "Scan path must be inside Home, /Applications, /Library or /System/Volumes/Data".into(),
         );
@@ -1231,7 +1256,10 @@ fn validated_roots_with_options(
     Ok(vec![canonical])
 }
 // Cache and snapshot lookups must not touch the selected filesystem path.
-fn lexical_roots(path: Option<String>, allow_protected: bool) -> Result<Vec<PathBuf>, String> {
+pub(crate) fn lexical_roots(
+    path: Option<String>,
+    allow_protected: bool,
+) -> Result<Vec<PathBuf>, String> {
     let Some(path) = path else {
         return default_roots();
     };
@@ -1257,6 +1285,7 @@ fn lexical_roots(path: Option<String>, allow_protected: bool) -> Result<Vec<Path
     ]
     .iter()
     .any(|r| path.starts_with(r))
+        && !agent_scan_root(&path, allow_protected)
     {
         return Err(
             "Scan path must be inside Home, /Applications, /Library or /System/Volumes/Data".into(),
@@ -1283,7 +1312,19 @@ fn test_cache_root() -> Option<PathBuf> {
 fn cache_directory() -> Option<PathBuf> {
     cache_directory_for(AGENT_CACHE.get() == Some(&true))
 }
+pub(crate) fn agent_scan_directory() -> Option<PathBuf> {
+    cache_directory_for(true)
+}
 fn cache_directory_for(agent: bool) -> Option<PathBuf> {
+    #[cfg(not(test))]
+    if agent {
+        if let Some(path) = std::env::var_os("CUBLET_AGENT_SCAN_DIR")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+        {
+            return Some(path);
+        }
+    }
     #[cfg(test)]
     let root = test_cache_root();
     #[cfg(all(not(test), not(feature = "benchmark")))]
@@ -1637,15 +1678,88 @@ fn read_reopened_cache_at(path: &Path, key: &str, partial: bool) -> Option<Reope
     Some(ReopenedCache { value, locator })
 }
 fn read_reopened_cache(key: &str) -> Option<ReopenedCache> {
-    for (path, partial) in [(cache_file(key)?, false), (checkpoint_file(key)?, true)] {
-        if let Some(reopened) = read_reopened_cache_at(&path, key, partial) {
-            if let Some(directory) = path.parent() {
-                let _ = trim_configured_cache(directory, Some(&path));
+    let path = cache_file(key)?;
+    let agent = read_reopened_cache_at(&path, key, false);
+    if let Some(seed) = desktop_seed(
+        key,
+        agent.as_ref().map(|c| (path.as_path(), &c.value.snapshot)),
+    ) {
+        return Some(seed.cache.into());
+    }
+    let (path, reopened) = if let Some(current) = agent {
+        (path, current)
+    } else {
+        let checkpoint = checkpoint_file(key)?;
+        let partial = read_reopened_cache_at(&checkpoint, key, true)?;
+        (checkpoint, partial)
+    };
+    if let Some(directory) = path.parent() {
+        let _ = trim_configured_cache(directory, Some(&path));
+    }
+    Some(reopened)
+}
+
+// The agent never touches desktop LRU timestamps, trims desktop storage, or
+// leaves a lazy index pointing at a generation that the desktop can rotate.
+struct DesktopSeed {
+    cache: Cache,
+    path: PathBuf,
+    _lock: fs::File,
+}
+fn desktop_seed(key: &str, agent: Option<(&Path, &DiskScan)>) -> Option<DesktopSeed> {
+    if AGENT_CACHE.get() != Some(&true) {
+        return None;
+    }
+    let path = cache_directory_for(false)?.join(cache_file(key)?.file_name()?);
+    desktop_seed_at(&path, key, agent)
+}
+fn desktop_seed_at(
+    path: &Path,
+    key: &str,
+    agent: Option<(&Path, &DiskScan)>,
+) -> Option<DesktopSeed> {
+    let directory = path.parent()?;
+    if !fs::symlink_metadata(directory).ok()?.is_dir()
+        || !fs::symlink_metadata(path).ok()?.is_file()
+    {
+        return None;
+    }
+    let lock = cache_process_lock_at(directory, true).ok()??;
+    if let Some((local, snapshot)) = agent {
+        // A JSON-only Desktop endpoint cannot displace an existing agent
+        // generation. Compare headers before decoding a potentially huge index.
+        let has_tree = |file: &Path| {
+            fs::symlink_metadata(file.with_extension("tree.cubt")).is_ok_and(|meta| meta.is_file())
+        };
+        if !has_tree(path) {
+            return None;
+        }
+        if has_tree(local) {
+            #[derive(Deserialize)]
+            struct Endpoint {
+                snapshot: Timestamp,
             }
-            return Some(reopened);
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Timestamp {
+                updated_at_ms: u64,
+            }
+            let (_, desktop) = cache_codec::read_header::<Endpoint>(path)?;
+            if desktop.snapshot.updated_at_ms <= snapshot.updated_at_ms {
+                return None;
+            }
         }
     }
-    None
+    let mut cache = read_locked_cache(path, key, false, true)?;
+    if cache.snapshot.index_policy_version != INDEX_POLICY_VERSION {
+        return None;
+    }
+    clean_cached_application_paths(&mut cache.snapshot);
+    Some(DesktopSeed {
+        cache,
+        path: path.to_owned(),
+        _lock: lock,
+    })
 }
 fn bounded_cache_bytes(value: &Cache, limit: u64) -> Option<Vec<u8>> {
     cache_codec::encode(value, limit, false)
@@ -2944,6 +3058,7 @@ pub fn get_disk_scan_comparison_with_baseline(
         current_updated_at_ms: snapshot.updated_at_ms,
         roots: snapshot.roots.clone(),
         entries: vec![],
+        growth_leaders: vec![],
         growth_bytes: 0,
         reduction_bytes: 0,
         net_bytes: 0,
@@ -3076,6 +3191,7 @@ fn retain_comparison(
     let bytes = result
         .entries
         .iter()
+        .chain(&result.growth_leaders)
         .map(|row| row.path.len() + row.name.len() + row.parent_path.len() + row.kind.len() + 256)
         .sum::<usize>()
         + result.roots.iter().map(String::len).sum::<usize>()
@@ -3398,24 +3514,39 @@ fn compare_archives(
         }
     }
     result.net_bytes = comparison_net(result.reduction_bytes, result.growth_bytes);
-    result.entries.sort_unstable_by(|a, b| {
-        b.growth_bytes
-            .max(b.reduction_bytes)
-            .cmp(&a.growth_bytes.max(a.reduction_bytes))
-            .then(a.path.cmp(&b.path))
-    });
-    // RPC payload is bounded independently of the durable index budget. Totals
-    // still cover every comparable partition, even when small rows are omitted.
-    if result.entries.len() > MAX_SHALLOW_DIRECTORY_ROWS {
-        result.entries.truncate(MAX_SHALLOW_DIRECTORY_ROWS);
-        result.limited = true;
-    }
+    result.rank_changes();
     result.status = if has_comparable {
         "ready"
     } else {
         "unavailable"
     }
     .into();
+}
+
+impl DiskScanComparison {
+    pub(crate) fn rank_changes(&mut self) {
+        self.entries.sort_unstable_by(|a, b| {
+            b.growth_bytes
+                .max(b.reduction_bytes)
+                .cmp(&a.growth_bytes.max(a.reduction_bytes))
+                .then(a.path.cmp(&b.path))
+        });
+        // For positive partitions the mixed sort key equals growth_bytes.
+        // Capture them before even the native row cap can discard smaller gains.
+        self.growth_leaders = self
+            .entries
+            .iter()
+            .filter(|entry| entry.growth_bytes > 0)
+            .take(10)
+            .cloned()
+            .collect();
+        // RPC payload is bounded independently of the durable index budget. Totals
+        // still cover every comparable partition, even when small rows are omitted.
+        if self.entries.len() > MAX_SHALLOW_DIRECTORY_ROWS {
+            self.entries.truncate(MAX_SHALLOW_DIRECTORY_ROWS);
+            self.limited = true;
+        }
+    }
 }
 
 /// Restore an exact scope for navigation without starting, finalizing or
@@ -3499,6 +3630,59 @@ fn lookup_cached_disk_scan(
     }
     Ok(Some(snapshot))
 }
+/// Read cached directory counters in request order, without opening any of
+/// the requested directories, enumerating their children or constructing views.
+pub(crate) fn cached_allocations(scan: &DiskScan, paths: &[PathBuf]) -> Vec<Option<u64>> {
+    let run = source_run(&scan.scan_id).ok();
+    snapshot_allocations(scan, paths, run.as_deref())
+}
+
+fn snapshot_allocations(scan: &DiskScan, paths: &[PathBuf], run: Option<&Run>) -> Vec<Option<u64>> {
+    let mut allocations: Vec<_> = paths
+        .iter()
+        .map(|p| {
+            let key = p.to_str()?;
+            scan.entries
+                .iter()
+                .chain(&scan.treemap_entries)
+                .find(|row| row.path == key && row.kind == "directory")
+                .map(|row| row.allocated_bytes)
+        })
+        .collect();
+    let Some(run) = run else { return allocations };
+    // Projected headers can omit small deep directories. Only decode the
+    // generation-checked lazy index if a missing key might be present.
+    let mut missing = paths.iter().zip(&allocations).filter_map(|(path, value)| {
+        if value.is_none() {
+            path.to_str()
+        } else {
+            None
+        }
+    });
+    if missing.any(|key| {
+        run.lazy_index
+            .get()
+            .is_none_or(|lazy| !lazy.locator.proves_absent(key))
+    }) && ensure_resident_index(run)
+    {
+        if let Ok(index) = run.index.lock() {
+            for (path, value) in paths.iter().zip(&mut allocations) {
+                if value.is_none() {
+                    *value = path
+                        .to_str()
+                        .and_then(|key| index.get(key))
+                        .filter(|row| row.kind == "directory" && Path::new(&row.path) == path)
+                        .map(|row| row.allocated_bytes);
+                }
+            }
+        }
+    }
+    if allocations.contains(&None) {
+        compact_tree::resident_allocations(run, paths, &mut allocations);
+    }
+    allocations
+}
+
 fn source_run(scan_id: &str) -> Result<Arc<Run>, String> {
     registry()
         .lock()
@@ -3531,7 +3715,7 @@ fn source_directory_path(run: &Run, requested: &str) -> Result<PathBuf, String> 
     }
     Ok(path)
 }
-fn readable_directory(path: &Path) -> Result<(), String> {
+pub(crate) fn readable_directory(path: &Path) -> Result<(), String> {
     let mut prefix = PathBuf::new();
     for component in path.components() {
         prefix.push(component);
@@ -3658,6 +3842,40 @@ fn directory_page_from_reader(
     limit: usize,
     reader: &mut DirectoryFrame,
 ) -> Result<DiskDirectoryPage, String> {
+    directory_window(run, path, after, 0, limit, reader)
+}
+
+/// MCP uses numeric offsets. Select names in one pass and stat only the page.
+pub(crate) fn agent_directory_page(
+    scan_id: &str,
+    requested: &str,
+    offset: usize,
+    limit: usize,
+) -> Result<DiskDirectoryPage, String> {
+    let run = source_run(scan_id)?;
+    let path = source_directory_path(&run, requested)?;
+    readable_directory(&path)?;
+    let mut reader = DirectoryFrame::open_layer(&path, source_device(&run, &path)?)
+        .map_err(|e| format!("Cannot list directory: {e}"))?;
+    directory_window(
+        &run,
+        &path,
+        None,
+        offset.min(1_000_000),
+        limit.clamp(1, 50),
+        &mut reader,
+    )
+}
+
+fn directory_window(
+    run: &Run,
+    path: &Path,
+    after: Option<&str>,
+    offset: usize,
+    limit: usize,
+    reader: &mut DirectoryFrame,
+) -> Result<DiskDirectoryPage, String> {
+    let limit = offset + limit;
     let mut names = BTreeSet::<std::ffi::OsString>::new();
     let mut issues = Vec::new();
     let after_name = after.and_then(|after| Path::new(after).file_name());
@@ -3716,7 +3934,7 @@ fn directory_page_from_reader(
             }
         })
     };
-    let names: Vec<_> = names.into_iter().collect();
+    let names: Vec<_> = names.into_iter().skip(offset).collect();
     let inspect_names =
         |names: &[std::ffi::OsString]| names.iter().map(|name| inspect(name)).collect::<Vec<_>>();
     #[cfg(target_os = "macos")]
@@ -4373,7 +4591,7 @@ fn allocated(meta: &fs::Metadata) -> u64 {
         meta.len()
     }
 }
-fn placeholder(meta: &fs::Metadata) -> bool {
+pub(crate) fn placeholder(meta: &fs::Metadata) -> bool {
     #[cfg(target_os = "macos")]
     {
         meta.st_flags() & 0x40000000 != 0
@@ -4410,7 +4628,7 @@ fn internal_cache_path(path: &Path) -> bool {
         .iter()
         .any(|cache| path.starts_with(cache))
 }
-fn excluded(path: &Path) -> bool {
+pub(crate) fn excluded(path: &Path) -> bool {
     let mut previous = false;
     for component in path.components() {
         if previous
@@ -9112,6 +9330,7 @@ mod tests {
             current_updated_at_ms: 0,
             roots: after.snapshot.roots.clone(),
             entries: vec![],
+            growth_leaders: vec![],
             growth_bytes: 0,
             reduction_bytes: 0,
             net_bytes: 0,
@@ -10642,6 +10861,51 @@ mod tests {
         assert!(!first.exists() && second.exists());
         assert!(trim_cache_directory(&directory, Some(&second), allocated - 1, 1).is_err());
         fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn cached_allocations_use_saved_directory_rows_without_live_paths() {
+        let root = fixture();
+        let deep = root.join("nested/child/a/b/c/d/e");
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("data"), [3u8; 8192]).unwrap();
+        let run = fixture_run(&root);
+        scan_roots(run.clone(), vec![root.clone()]);
+        let key = cache_key(std::slice::from_ref(&root), true);
+        let cache = cache_value(&key, &run);
+        let expected = cache.index[deep.to_str().unwrap()].allocated_bytes;
+        let path = root.join("saved.json");
+        fs::write(
+            &path,
+            bounded_cache_bytes(&cache, MAX_CACHE_FILE_BYTES).unwrap(),
+        )
+        .unwrap();
+        let restored =
+            run_from_reopened_cache(read_reopened_cache_at(&path, &key, false).unwrap(), true);
+        let mut scan = restored.snapshot.lock().unwrap().clone();
+        // Stress a full projection in which the indexed target is absent.
+        scan.entries = (0..MAX_SHALLOW_DIRECTORY_ROWS)
+            .map(|i| new_entry(&root.join(format!("entry-{i}")), true))
+            .collect();
+        scan.treemap_entries = (0..MAX_TREEMAP_ROWS)
+            .map(|i| new_entry(&root.join(format!("treemap-{i}")), true))
+            .collect();
+        fs::remove_dir_all(root.join("nested")).unwrap();
+        let mut paths: Vec<_> = (0..17).map(|i| root.join(format!("missing-{i}"))).collect();
+        paths[1] = deep.clone();
+        paths[16] = deep;
+        let mut values = vec![None; paths.len()];
+        values[1] = Some(expected);
+        values[16] = Some(expected);
+        assert_eq!(snapshot_allocations(&scan, &paths, Some(&restored)), values);
+        fs::remove_dir_all(&root).unwrap();
+        let start = Instant::now();
+        for _ in 0..100 {
+            assert_eq!(snapshot_allocations(&scan, &paths, Some(&restored)), values);
+        }
+        println!(
+            "warm 17-path allocation lookup mean {:?}",
+            start.elapsed() / 100
+        );
     }
     #[test]
     fn deep_snapshot_navigation_uses_saved_index_after_fixture_is_removed() {
@@ -12478,6 +12742,39 @@ mod tests {
                 "{operation} must not retry"
             );
         }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn desktop_seed_is_locked_read_only_and_requires_exact_completed_scope() {
+        let root = fixture();
+        let key = cache_key(std::slice::from_ref(&root), true);
+        let run = fixture_run(&root);
+        scan_roots(run.clone(), vec![root.clone()]);
+        let mut cache = cache_value(&key, &run);
+        let directory = root.join("disk-scans");
+        fs::create_dir(&directory).unwrap();
+        let path = directory.join("fixture.json");
+        let bytes = bounded_cache_bytes(&cache, MAX_CACHE_FILE_BYTES).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        assert!(desktop_seed_at(&path, &key, None).is_none());
+        assert!(!directory.join("storage.lock").exists());
+        drop(cache_process_lock_at(&directory, false).unwrap());
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        let seed = desktop_seed_at(&path, &key, None).unwrap();
+        assert_eq!(seed.cache.snapshot.scan_id, cache.snapshot.scan_id);
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), modified);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        drop(seed);
+        let other_policy = cache_key(std::slice::from_ref(&root), false);
+        assert!(desktop_seed_at(&path, &other_policy, None).is_none());
+        cache.snapshot.status = "cancelled".into();
+        fs::write(
+            &path,
+            bounded_cache_bytes(&cache, MAX_CACHE_FILE_BYTES).unwrap(),
+        )
+        .unwrap();
+        assert!(desktop_seed_at(&path, &key, None).is_none());
         fs::remove_dir_all(root).unwrap();
     }
 

@@ -1,5 +1,5 @@
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -51,6 +51,7 @@ fn detached(root: &Path) -> Command {
         .env("HOME", home)
         .env("MSM_DISK_CACHE_ROOT", root.join("cache"))
         .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .env_remove("CUBLET_AGENT_SCAN_DIR")
         .env_remove("ELECTRON_RUN_AS_NODE")
         .env_remove("NODE_PATH")
         .env_remove("NODE_OPTIONS");
@@ -63,16 +64,37 @@ struct Rpc {
     output: Receiver<String>,
     reader: Option<JoinHandle<()>>,
     id: u64,
-    compact: bool,
 }
 
 impl Rpc {
+    fn start_with_inventory(root: &Path, flags: &[&str]) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let path = root.join("fixture-ps");
+        fs::write(
+            &path,
+            format!("#!/bin/sh\necho '{} /bin/fixture'\n", unsafe {
+                libc::getuid()
+            }),
+        )
+        .unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        Self::start(root, flags)
+    }
     fn start(root: &Path, flags: &[&str]) -> Self {
         let home = root.join("home");
         let temp = root.join("tmp");
         fs::create_dir_all(&home).unwrap();
-        fs::create_dir(&temp).unwrap();
-        let mut process = detached(root)
+        fs::create_dir_all(&temp).unwrap();
+        let mut command = detached(root);
+        let override_dir = root.join("agent-scan-override");
+        if override_dir.is_dir() {
+            command.env("CUBLET_AGENT_SCAN_DIR", override_dir);
+        }
+        let inventory = root.join("fixture-ps");
+        if inventory.exists() {
+            command.env("CUBLET_PS_PROGRAM", inventory);
+        }
+        let mut process = command
             .arg("--mcp")
             .args(flags)
             .env("HOME", &home)
@@ -102,7 +124,6 @@ impl Rpc {
             output,
             reader: Some(reader),
             id: 0,
-            compact: flags.contains(&"--profile"),
         };
         let initialized = rpc.request(
             "initialize",
@@ -110,6 +131,14 @@ impl Rpc {
         );
         assert_eq!(initialized["protocolVersion"], "2025-11-25");
         assert_eq!(initialized["serverInfo"]["name"], "cublet-cleaner");
+        let instructions = initialized["instructions"].as_str().unwrap();
+        assert!(instructions.contains("Skip preview"));
+        if !flags.contains(&"--profile") {
+            assert!(instructions.contains("includeTriage=true"));
+            assert!(instructions.contains("STRICT TWO-TURN RULE"));
+            assert!(instructions.contains("uncheckedSharedData"));
+            assert!(instructions.contains("ask for confirmation again"));
+        }
         rpc.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
         rpc
     }
@@ -137,11 +166,8 @@ impl Rpc {
         assert_eq!(result["isError"], false, "{name}: {result}");
         let text_value: Value =
             serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
-        if self.compact {
-            assert!(result.get("structuredContent").is_none(), "{name}");
-        } else {
-            assert_eq!(result["structuredContent"], text_value, "{name}");
-        }
+        assert!(result.get("structuredContent").is_none());
+        assert_eq!(result["content"].as_array().unwrap().len(), 1);
         text_value
     }
 
@@ -181,330 +207,262 @@ impl Drop for Rpc {
 
 #[test]
 fn tools_list_checks_all_four_stdio_modes() {
-    let fixture = Fixture::new();
-    let mut unique = HashSet::new();
-    for (index, (flags, cleanup_profile, enabled)) in [
-        (&[][..], false, false),
-        (&["--allow-cleanup"][..], false, true),
-        (&["--profile", "cleanup"][..], true, false),
-        (&["--profile", "cleanup", "--allow-cleanup"][..], true, true),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let root = fixture.0.join(index.to_string());
-        let mut rpc = Rpc::start(&root, flags);
+    for flags in [
+        &[][..],
+        &["--allow-cleanup"],
+        &["--profile", "cleanup"],
+        &["--profile", "cleanup", "--allow-cleanup"],
+    ] {
+        let fixture = Fixture::new();
+        let mut rpc = Rpc::start(&fixture.0, flags);
         let result = rpc.request("tools/list", json!({}));
-        let listed = result["tools"].as_array().unwrap();
-        let mut expected = if cleanup_profile {
-            HashMap::from([("cleanup_status", [false, false, false, false])])
-        } else {
-            HashMap::from([
-                ("storage_status", [true, false, true, false]),
-                ("scan", [false, false, false, false]),
-                ("scan_poll", [true, false, true, false]),
-                ("scan_view", [true, false, true, false]),
-                ("scan_list", [true, false, true, false]),
-                ("scan_growth", [true, false, true, false]),
-                ("scan_history", [true, false, true, false]),
-                ("scan_cancel", [false, false, true, false]),
-                ("cleanup_preview", [false, false, false, false]),
-                ("cleanup_status", [false, false, false, false]),
-                ("cleanup_cancel", [false, false, true, false]),
-            ])
-        };
-        if cleanup_profile {
-            if enabled {
-                expected.insert("reclaim_space", [false, true, false, false]);
-            }
-            assert!(serde_json::to_vec(&result["tools"]).unwrap().len() < 12 * 1024);
-        } else {
-            if enabled {
-                expected.insert("cleanup_execute", [false, true, true, false]);
-            }
+        println!("{flags:?} tools/list {} bytes", result.to_string().len());
+        assert!(result.to_string().len() <= 5000);
+        let tools = result["tools"].as_array().unwrap();
+        let mut expected = vec!["disk_reclaim", "job_status"];
+        if !flags.contains(&"--profile") {
+            expected.push("disk_inspect");
             if cfg!(target_os = "macos") {
-                expected.extend([
-                    ("search_applications", [true, false, true, false]),
-                    ("get_cleanup_disposition", [true, false, true, false]),
-                    ("preview_app_uninstall", [false, false, false, false]),
-                ]);
-                if enabled {
-                    expected.insert("execute_app_uninstall", [false, true, true, false]);
-                }
+                expected.push("app_uninstall")
             }
+        } else {
+            rpc.call_error("disk_inspect", json!({}), "Unknown or disabled tool");
         }
-        for definition in listed {
-            let name = definition["name"].as_str().unwrap();
-            unique.insert(name.to_owned());
-            let values = expected
-                .remove(name)
-                .unwrap_or_else(|| panic!("{flags:?}: unexpected or duplicate {name}"));
-            let annotations = definition["annotations"].as_object().unwrap();
-            assert_eq!(annotations.len(), 4, "{flags:?} {name}: {annotations:?}");
-            for (key, value) in [
-                "readOnlyHint",
-                "destructiveHint",
-                "idempotentHint",
-                "openWorldHint",
-            ]
-            .into_iter()
-            .zip(values)
-            {
-                assert!(annotations[key].is_boolean(), "{flags:?} {name}.{key}");
-                assert_eq!(annotations[key], value, "{flags:?} {name}.{key}");
-            }
+        assert_eq!(tools.len(), expected.len());
+        for name in expected {
+            assert!(tools.iter().any(|t| t["name"] == name));
         }
-        assert!(expected.is_empty(), "{flags:?}: missing {expected:?}");
-        if cleanup_profile {
+        rpc.call_error("disk_reclaim", json!({}), "Provide scope or paths");
+        if !flags.contains(&"--allow-cleanup") {
             rpc.call_error(
-                "cleanup_status",
-                json!({"operationId":"missing","waitMs":0,"cancel":true}),
-                "Unknown or expired cleanup job",
+                "disk_reclaim",
+                json!({"mode":"execute","scope":fixture.0}),
+                "Invalid argument mode",
             );
-            rpc.call_error(
-                "cleanup_status",
-                json!({"operationId":"missing","waitMs":2001}),
-                "Invalid argument waitMs (expected integer 0..=2000)",
-            );
-            if enabled {
-                rpc.call_error(
-                    "reclaim_space",
-                    json!({"scope":"/unused","targetAvailableBytes":0}),
-                    "Invalid argument targetAvailableBytes (expected integer >= 1)",
-                );
-                let scope = root.join("empty");
-                fs::create_dir(&scope).unwrap();
-                let goal = json!({"scope":scope,"targetAvailableBytes":1,"waitMs":0});
-                let first = reclaim_noop(&mut rpc, goal.clone());
-                let replay = reclaim_noop(&mut rpc, goal);
-                assert_ne!(first, replay);
-                assert!(fs::read_dir(scope).unwrap().next().is_none());
-            } else {
-                rpc.call_error("reclaim_space", json!({}), "Unknown or disabled tool");
-            }
         }
+        // The fixture Home itself is under protected /private. Use a scoped
+        // temporary workspace for this profile test, independent of host FDA.
+        let workspace = fixture.0.join("home/workspace");
+        fs::create_dir(&workspace).unwrap();
+        let preview = rpc.call(
+            "disk_reclaim",
+            json!({"scope":workspace,"providers":["pip_cache"],"includeTriage":!flags.contains(&"--profile")}),
+        );
+        assert_eq!(preview["state"], "ready");
+        assert_eq!(
+            preview.get("triage").is_some(),
+            !flags.contains(&"--profile")
+        );
+        assert_eq!(
+            rpc.call("job_status", json!({"jobId":preview["operationId"]})),
+            preview
+        );
         rpc.finish();
     }
-    assert_eq!(
-        unique.len(),
-        if cfg!(target_os = "macos") { 17 } else { 13 }
-    );
 }
 
-fn reclaim_noop(rpc: &mut Rpc, goal: Value) -> Value {
-    let started = rpc.call("reclaim_space", goal);
-    let operation = &started["operationId"];
-    assert!(operation.is_string(), "{started}");
-    let finished = poll(
-        || {
-            rpc.call(
-                "cleanup_status",
-                json!({"operationId":operation,"waitMs":0}),
-            )
-        },
-        "state",
-        &["running", "measuring"],
-    );
-    assert_eq!(finished["state"], "completed", "{finished}");
-    assert_eq!(finished["deletedFiles"], 0);
-    assert_eq!(finished["goalReached"], true);
-    let cancelled = rpc.call(
-        "cleanup_status",
-        json!({"operationId":operation,"cancel":true,"waitMs":0}),
-    );
-    assert_eq!(cancelled["state"], "completed");
-    assert_eq!(cancelled["operationId"], *operation);
-    operation.clone()
-}
-
-fn poll(mut read: impl FnMut() -> Value, key: &str, active: &[&str]) -> Value {
-    let deadline = Instant::now() + TIMEOUT;
-    loop {
-        let state = read();
-        if !active.contains(&state[key].as_str().unwrap()) {
-            return state;
+#[test]
+fn unsupported_triage_requests_never_start_cleanup() {
+    let expected =
+        "includeTriage: true requires a scope and the default profile with disk_inspect enabled";
+    for flags in [
+        &["--allow-cleanup"][..],
+        &["--profile", "cleanup", "--allow-cleanup"],
+    ] {
+        let fixture = Fixture::new();
+        let mut rpc = Rpc::start_with_inventory(&fixture.0, flags);
+        let scope = fixture.0.join("home/workspace");
+        let cache = scope.join(".npm/_cacache");
+        fs::create_dir_all(&cache).unwrap();
+        let file = cache.join("artifact");
+        fs::write(&file, b"must survive").unwrap();
+        for mode in ["preview", "execute"] {
+            let mut args = json!({"mode":mode,"includeTriage":true,"paths":[cache],"waitMs":0});
+            if flags.contains(&"--profile") {
+                args["scope"] = json!(scope);
+            }
+            rpc.call_error("disk_reclaim", args, expected);
         }
+        // The first valid request must still be operation 1.
+        let preview = rpc.call("disk_reclaim", json!({"paths":[cache]}));
         assert!(
-            Instant::now() < deadline,
-            "background work did not finish: {state}"
+            preview["operationId"].as_str().unwrap().ends_with("-1"),
+            "{preview}"
         );
-        thread::sleep(Duration::from_millis(10));
+        rpc.finish();
+        assert_eq!(fs::read(file).unwrap(), b"must survive");
     }
-}
-
-fn scan_result(rpc: &mut Rpc, job: &Value) -> Value {
-    poll(
-        || rpc.call("scan_poll", json!({"jobId":job,"limit":2})),
-        "status",
-        &["loadingCache", "starting", "running", "cancelling"],
-    )
 }
 
 #[test]
 fn detached_full_profile_calls_every_tool_with_owned_fixtures() {
+    use std::os::unix::{fs::PermissionsExt, io::AsRawFd};
     let fixture = Fixture::new();
-    let mut rpc = Rpc::start(&fixture.0, &["--allow-cleanup"]);
-    let home = fixture.0.join("home");
-    let tools = rpc.request("tools/list", json!({}));
-    assert_eq!(
-        tools["tools"].as_array().unwrap().len(),
-        if cfg!(target_os = "macos") { 16 } else { 12 }
-    );
-    rpc.call_error(
-        "set_cleanup_disposition",
-        json!({"mode":"trash"}),
-        "Unknown or disabled tool",
-    );
-    let project = home.join("project");
-    let target = project.join("target");
+    let root = &fixture.0;
+    let home = root.join("home");
+    let scope = home.join("workspace");
+    let vault = scope.join("private-vault");
+    let target = scope.join("old-api/target");
     let artifact = target.join("debug/deps/fixture.rlib");
-    fs::create_dir_all(artifact.parent().unwrap()).unwrap();
+    for p in [
+        &vault,
+        artifact.parent().unwrap(),
+        &scope.join("web-app/node_modules"),
+        &scope.join("Downloads"),
+        &scope.join("Library/Developer/Xcode/Archives"),
+        &scope.join("Library/Developer/CoreSimulator"),
+    ] {
+        fs::create_dir_all(p).unwrap();
+    }
     fs::write(
-        project.join("Cargo.toml"),
+        scope.join("old-api/Cargo.toml"),
         "[package]\nname='fixture'\nversion='0.0.0'\n",
     )
     .unwrap();
-    fs::write(&artifact, b"initial").unwrap();
-
-    let storage = rpc.call("storage_status", json!({}));
-    assert_eq!(storage["overview"]["capacity"]["path"], json!(home));
-    assert!(
-        storage["overview"]["capacity"]["totalBytes"]
-            .as_u64()
-            .unwrap()
-            > 0
-    );
-    assert_eq!(storage["cacheMode"], "isolated");
-    assert_eq!(storage["cleanupEnabled"], true);
-    let scan_args = json!({"path":target,"allowProtected":true});
-    let first = rpc.call("scan", scan_args.clone())["jobId"].clone();
-    let complete = scan_result(&mut rpc, &first);
-    assert_eq!(complete["status"], "complete", "{complete}");
-    assert_eq!(complete["current"]["roots"], json!([target]));
-    let view_args = json!({"jobId":first,"path":target,"source":"current","limit":1});
-    let view = rpc.call("scan_view", view_args.clone());
-    assert_eq!(view["viewPath"], json!(target));
-    assert_eq!(view["scanId"], complete["current"]["scanId"]);
-    assert_eq!(view["entries"].as_array().unwrap().len(), 1);
-    let list = rpc.call("scan_list", view_args);
-    assert_eq!(list["entries"][0]["path"], json!(target.join("debug")));
-    assert_eq!(list["hasMore"], false);
-    let before = rpc.call("scan_history", json!({"jobId":first}));
-    let baseline = &before["current"]["id"];
-    assert!(baseline.is_string(), "{before}");
-    assert_eq!(before["snapshots"], json!([]));
-
-    let contents = vec![b'x'; 128 * 1024];
-    fs::write(&artifact, &contents).unwrap();
-    let second = rpc.call("scan", scan_args.clone())["jobId"].clone();
-    assert_ne!(first, second);
-    let complete = scan_result(&mut rpc, &second);
-    assert_eq!(complete["status"], "complete", "{complete}");
-    let history = rpc.call("scan_history", json!({"jobId":second,"limit":1}));
-    assert_eq!(&history["snapshots"][0]["id"], baseline);
-    assert_ne!(history["current"]["id"], *baseline);
-    let growth = rpc.call(
-        "scan_growth",
-        json!({"jobId":second,"path":target,"baselineId":baseline,"limit":2}),
-    );
-    assert_eq!(growth["status"], "ready", "{growth}");
-    assert_eq!(growth["baselineId"], *baseline);
-    assert_eq!(growth["currentId"], history["current"]["id"]);
-
-    let third = rpc.call("scan", scan_args)["jobId"].clone();
-    let cancelled = rpc.call("scan_cancel", json!({"jobId":third}));
-    assert_eq!(cancelled["jobId"], third);
-    let final_scan = scan_result(&mut rpc, &third);
-    if cancelled["cancelRequested"] == true {
-        assert_eq!(final_scan["status"], "cancelled", "{final_scan}");
-    } else {
-        assert_eq!(final_scan["status"], "complete", "{final_scan}");
-    }
+    fs::write(&artifact, b"owned").unwrap();
+    fs::write(scope.join("Downloads/old.dmg"), b"installer").unwrap();
+    let sparse = scope.join("vm-disk.raw");
+    fs::File::create(&sparse).unwrap().set_len(2 << 30).unwrap();
+    let lock = fs::File::create(target.join(".cargo-lock")).unwrap();
     assert_eq!(
-        rpc.call("scan_cancel", json!({"jobId":third}))["status"],
-        final_scan["status"]
+        unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
     );
-
-    let preview_args = json!({"path":target,"kind":"rust_target"});
-    let preview = rpc.call("cleanup_preview", preview_args.clone());
-    assert_eq!(preview["state"], "planning");
-    let ready = poll(
-        || rpc.call("cleanup_status", json!({"jobId":preview["jobId"]})),
-        "state",
-        &["planning"],
-    );
-    assert_eq!(ready["state"], "ready", "{ready}");
-    assert_eq!(ready["planId"], preview["jobId"]);
-    assert_eq!(ready["plannedFiles"], 1);
-    let second_preview = rpc.call("cleanup_preview", preview_args);
-    let args = json!({"jobId":second_preview["jobId"]});
-    let cancel = rpc.call("cleanup_cancel", args.clone());
-    assert_eq!(cancel["jobId"], second_preview["jobId"]);
-    if cancel["state"] == "planning" {
-        assert_eq!(cancel["cancellationRequested"], true);
+    let dirs = [
+        "Library/Developer/Xcode/DerivedData",
+        "Library/Caches/Homebrew",
+        ".npm/_cacache",
+        "Library/Caches/pip",
+    ];
+    for dir in dirs {
+        fs::create_dir_all(scope.join(dir)).unwrap();
+        fs::write(scope.join(dir).join("cache.bin"), vec![1; 8192]).unwrap();
     }
-    let result = poll(
-        || rpc.call("cleanup_status", args.clone()),
-        "state",
-        &["planning"],
+    for i in 0..60 {
+        let package = scope.join(format!("web-app/node_modules/pkg-{i}"));
+        fs::create_dir(&package).unwrap();
+        fs::write(package.join("index.js"), b"module").unwrap();
+    }
+    let mut rpc = Rpc::start_with_inventory(root, &["--allow-cleanup"]);
+    fs::set_permissions(&vault, fs::Permissions::from_mode(0)).unwrap();
+    let inspect = rpc.call("disk_inspect", json!({"path":scope,"limit":100}));
+    assert_eq!(inspect["root"], json!(scope));
+    let top = inspect["top"].as_array().unwrap();
+    assert!(top.iter().any(|row| row["p"] == "web-app"));
+    assert!(top
+        .iter()
+        .all(|row| !row["p"].as_str().unwrap().contains("node_modules/")));
+    assert!(
+        inspect["sparseFiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["p"] == "vm-disk.raw"),
+        "{inspect}"
     );
     assert!(
-        matches!(result["state"].as_str(), Some("ready" | "cancelled")),
-        "{result}"
+        inspect["unreadable"]["samples"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["p"] == "private-vault"),
+        "{inspect}"
     );
-    assert_eq!(rpc.call("cleanup_cancel", args), result);
-    assert_eq!(fs::read(&artifact).unwrap(), contents);
-
+    let candidates = &inspect["candidates"];
+    for key in ["l1Manual", "l2Review", "l3Protected"] {
+        assert!(!candidates[key].as_array().unwrap().is_empty(), "{inspect}");
+    }
+    assert!(
+        candidates["l1Native"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["p"] == "old-api/target" && r["active"] == true),
+        "{inspect}"
+    );
+    let browse = rpc.call(
+        "disk_inspect",
+        json!({"mode":"browse","path":scope,"jobId":inspect["jobId"],"limit":2}),
+    );
+    assert!(browse.to_string().len() < 5000, "{browse}");
     rpc.call_error(
-        "cleanup_execute",
-        json!({"planId":""}),
-        "Invalid argument planId",
+        "disk_reclaim",
+        json!({"scope":scope,"paths":["x/../old-api/target"]}),
+        "Path outside scope",
     );
-    if cfg!(target_os = "macos") {
-        let policy = rpc.call("get_cleanup_disposition", json!({}));
-        assert_eq!(policy, json!({"mode":"permanent","revision":"default"}));
-        rpc.call_error(
-            "search_applications",
-            json!({"limit":201}),
-            "Invalid argument limit (expected integer 1..=200)",
-        );
-        rpc.call_error(
-            "preview_app_uninstall",
-            json!({"paths":[]}),
-            "Invalid argument paths",
-        );
-        rpc.call_error(
-            "execute_app_uninstall",
-            json!({"planId":"unused","selectedIds":["app"],"mode":"permanent","confirmed":false}),
-            "Confirm the exact items and cleanup disposition",
-        );
-    }
-    let execution = rpc.call("cleanup_execute", json!({"planId":ready["planId"]}));
-    assert_eq!(execution["operation"], "execute");
-    let receipt = poll(
-        || rpc.call("cleanup_status", json!({"jobId":execution["jobId"]})),
-        "state",
-        &["running", "measuring"],
+    rpc.call_error(
+        "disk_reclaim",
+        json!({"paths":["old-api/target"]}),
+        "Expected absolute paths",
     );
-    assert_eq!(receipt["planId"], ready["planId"]);
-    if receipt["state"] == "completed" {
-        assert_eq!(receipt["deletedFiles"], 1, "{receipt}");
-        assert!(!artifact.exists());
-    } else {
-        assert_eq!(receipt["deletedFiles"], 0, "{receipt}");
-        assert_eq!(fs::read(&artifact).unwrap(), contents);
-        assert!(
-            receipt["error"]
-                .as_str()
-                .is_some_and(|s| s.contains("inspection")
-                    || s.contains("process")
-                    || s.contains("permitted")),
-            "{receipt}"
-        );
+    let selected = rpc.call(
+        "disk_reclaim",
+        json!({"scope":scope,"paths":["old-api/target",target]}),
+    );
+    assert_eq!(selected["targets"].as_array().unwrap().len(), 1);
+    assert_eq!(selected["targets"][0]["p"], "old-api/target");
+    assert!(selected.get("triage").is_none());
+    let preview = rpc.call("disk_reclaim", json!({"scope":scope}));
+    assert_eq!(preview["state"], "ready", "{preview}");
+    assert_eq!(preview["targets"].as_array().unwrap().len(), 5, "{preview}");
+    assert!(preview["totalReclaimableBytes"].as_u64().unwrap() > 0);
+    for dir in dirs {
+        assert!(scope.join(dir).join("cache.bin").exists())
     }
-    #[cfg(target_os = "macos")]
-    standalone_app_flow(&mut rpc, &home);
+    cli(root, &["--set-disposition", "trash"]);
+    rpc.call_error("disk_reclaim",json!({"mode":"execute","scope":scope}),"Cleanup is set to Move to Trash. Moving these files would not satisfy a free-space goal. No files were changed. Do NOT bypass this guard with shell rm -rf or --set-disposition; explain why Move to Trash does not free APFS space and let the user switch Cublet Settings to Permanent deletion.");
+    cli(root, &["--set-disposition", "permanent"]);
+    let mut receipt = rpc.call(
+        "disk_reclaim",
+        json!({"mode":"execute","scope":scope,"waitMs":0,"includeTriage":true}),
+    );
+    if receipt["state"] == "running" {
+        receipt = rpc.call("job_status", json!({"jobId":receipt["jobId"],"limit":100}));
+    }
+    fs::set_permissions(&vault, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(receipt["root"], json!(scope));
+    let triage = &receipt["triage"];
+    assert_eq!(triage["state"], "complete", "{receipt}");
+    assert!(triage["top"].as_array().unwrap().len() <= 12);
+    for k in ["volume", "cleanupDisposition", "root"] {
+        assert!(triage.get(k).is_none());
+    }
+    assert!(
+        triage["candidates"]["l1Native"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["p"] == "Library/Caches/pip" && r["alloc"].as_u64().unwrap() > 0),
+        "{triage}"
+    );
+    assert!(receipt["cleaned"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|r| dirs.contains(&r["p"].as_str().unwrap())));
+    assert_eq!(receipt["deletedFiles"], 4, "{receipt}");
+    assert_eq!(receipt["deletedLogicalBytes"], 32768);
+    assert!(
+        receipt["retained"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["p"] == "old-api/target" && r["disposition"] == "observed_active"),
+        "{receipt}"
+    );
+    for dir in dirs {
+        assert_eq!(fs::read_dir(scope.join(dir)).unwrap().count(), 0)
+    }
+    assert!(artifact.exists());
+    assert!(sparse.exists());
     rpc.finish();
+    #[cfg(target_os = "macos")]
+    {
+        let second = Fixture::new();
+        let mut apps = Rpc::start(&second.0, &["--allow-cleanup"]);
+        standalone_app_flow(&mut apps, &second.0.join("home"));
+        apps.finish();
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -526,8 +484,8 @@ fn standalone_app_flow(rpc: &mut Rpc, home: &Path) {
     )
     .unwrap();
     let found = rpc.call(
-        "search_applications",
-        json!({"query":"org.cublet.detached.fixture","refresh":true}),
+        "app_uninstall",
+        json!({"action":"search","query":"org.cublet.detached.fixture","refresh":true,"limit":100}),
     );
     let row = found["applications"]
         .as_array()
@@ -537,17 +495,30 @@ fn standalone_app_flow(rpc: &mut Rpc, home: &Path) {
         .unwrap_or_else(|| panic!("{found}"));
     assert_eq!(row["name"], "Detached Fixture");
     assert_eq!(row["bundleBytesKnown"], true);
-    let preview = rpc.call("preview_app_uninstall", json!({"paths":[app]}));
+    let preview = rpc.call("app_uninstall", json!({"action":"preview","paths":[app]}));
     let item = &preview["items"][0];
     assert_eq!(item["path"], json!(app));
     assert_eq!(item["evidence"], "verified-independent-bundle", "{preview}");
     assert_eq!(preview["mode"], "permanent");
-    let args = json!({"planId":preview["planId"],"selectedIds":[item["id"]],"mode":"permanent","confirmed":true});
+    assert_eq!(found["cleanupDisposition"], "permanent");
+    assert!(preview["uncheckedSharedData"].is_array());
+    rpc.call_error(
+        "app_uninstall",
+        json!({"action":"execute","confirmed":false}),
+        "Confirm the exact items and cleanup disposition",
+    );
+    let args = json!({"action":"execute","planId":preview["planId"],"selectedIds":[item["id"]],"mode":"permanent","confirmed":true});
+    let mut stale = args.clone();
+    stale["planId"] = json!("expired");
+    rpc.call_error("app_uninstall",stale,"卸载预览已失效，请重新预览 (call app_uninstall(action='preview', paths=[...]) once, verify items/sizes/mode match what the user previously approved before executing; if anything changed, disclose changes and ask for confirmation again.)");
     let mut invalid = args.clone();
     invalid["selectedIds"] = json!(["forged"]);
-    rpc.call_error("execute_app_uninstall", invalid, "请选择预览中的项目");
-    let result = rpc.call("execute_app_uninstall", args.clone());
-    assert_eq!(rpc.call("execute_app_uninstall", args), result);
+    rpc.call_error("app_uninstall", invalid, "请选择预览中的项目");
+    let applications = home.join("Applications");
+    let before = rpc.call("disk_inspect", json!({"path":applications}));
+    assert_eq!(before["state"], "complete", "{before}");
+    let result = rpc.call("app_uninstall", args.clone());
+    assert_eq!(rpc.call("app_uninstall", args), result);
     // A restricted runner may prohibit /bin/ps. Only accept the precise
     // fail-closed receipt if the runner independently denies that probe.
     if !Command::new("/bin/ps")
@@ -567,6 +538,11 @@ fn standalone_app_flow(rpc: &mut Rpc, home: &Path) {
             json!({"mode":"permanent","movedAppPaths":[app],"movedPaths":[app],"failures":[]})
         );
         assert!(!app.exists());
+        let mut restarted = Rpc::start(home.parent().unwrap(), &[]);
+        let after = restarted.call("disk_inspect", json!({"path":applications,"refresh":false}));
+        assert_eq!(after["state"], "complete", "{after}");
+        assert_ne!(after["freshness"], "cached", "{after}");
+        restarted.finish();
     }
 }
 
@@ -763,4 +739,348 @@ fn skill_install_preserves_desktop_links_and_unrelated_user_files() {
         .status
         .success());
     assert!(!root.join("skills").exists());
+}
+
+#[test]
+fn inspect_reopens_persisted_snapshot_without_blocking_on_the_storage_lock() {
+    let fixture = Fixture::new();
+    let scope = fixture.0.join("home/workspace");
+    let old = scope.join("before");
+    fs::create_dir_all(&old).unwrap();
+    fs::write(old.join("data"), vec![1; 65536]).unwrap();
+    let mut writer = Rpc::start(&fixture.0, &[]);
+    let cold = writer.call(
+        "disk_inspect",
+        json!({"path":scope,"refresh":false,"waitMs":0}),
+    );
+    assert_eq!(cold["state"], "running", "{cold}");
+    assert!(cold["jobId"].is_string());
+    let first = writer.call("job_status", json!({"jobId":cold["jobId"]}));
+    assert_eq!(first["state"], "complete", "{first}");
+    assert!(
+        first["top"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["p"] == "before"),
+        "{first}"
+    );
+    writer.finish();
+
+    // A live measurement would see the renamed directory. Keep the saved
+    // snapshot locked until both zero-wait requests have returned.
+    fs::rename(&old, scope.join("after")).unwrap();
+    let mut reader = Rpc::start(&fixture.0, &[]);
+    use std::os::fd::AsRawFd;
+    let lock = ["cache", "home/Library/Caches", "xdg-cache"]
+        .iter()
+        .find_map(|base| {
+            fs::File::open(
+                fixture
+                    .0
+                    .join(base)
+                    .join("com.zeeland.codex-storage-manager/agent-disk-scans/storage.lock"),
+            )
+            .ok()
+        })
+        .expect("fixture agent cache lock");
+    assert_eq!(
+        unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
+    let started = Instant::now();
+    let pending = reader.call(
+        "disk_inspect",
+        json!({"path":scope,"refresh":false,"waitMs":0}),
+    );
+    assert_eq!(pending["state"], "running", "{pending}");
+    let poll = reader.call("job_status", json!({"jobId":pending["jobId"],"waitMs":0}));
+    assert_eq!(poll["state"], "running", "{poll}");
+    assert_eq!(poll["jobId"], pending["jobId"]);
+    assert!(
+        started.elapsed() < Duration::from_millis(1500),
+        "zero-wait requests blocked for {:?}",
+        started.elapsed()
+    );
+    drop(lock);
+    let cached = reader.call("job_status", json!({"jobId":pending["jobId"]}));
+    assert_eq!(cached["state"], "complete", "{cached}");
+    assert_eq!(cached["freshness"], "cached");
+    assert!(cached["cacheAgeMs"].is_u64());
+    assert_eq!(cached["top"], first["top"]);
+    assert_eq!(cached["updatedAtMs"], first["updatedAtMs"]);
+    assert_eq!(cached["updatedIso"], first["updatedIso"]);
+    assert!(cached["updatedIso"].as_str().unwrap().ends_with('Z'));
+    reader.finish();
+
+    // A fresh audit after the restart must see the new name.
+    let mut auditor = Rpc::start(&fixture.0, &[]);
+    let running = auditor.call(
+        "disk_inspect",
+        json!({"path":scope,"refresh":true,"waitMs":0}),
+    );
+    assert_eq!(running["state"], "running", "{running}");
+    assert!(running["jobId"].is_string());
+    let fresh = auditor.call("job_status", json!({"jobId":running["jobId"]}));
+    assert_eq!(fresh["volume"]["path"], json!(scope));
+    assert!(fresh["volume"]["totalBytes"].as_u64().unwrap() > 0);
+    assert!(fresh["fullDiskAccess"].is_string());
+    assert!(fresh["cleanupDisposition"].is_string());
+    assert_eq!(fresh["state"], "complete", "{fresh}");
+    assert!(
+        fresh["top"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["p"] == "after"),
+        "{fresh}"
+    );
+    auditor.finish();
+}
+
+#[test]
+fn inspect_presentations_sharing_one_snapshot_can_be_polled_out_of_order() {
+    let fixture = Fixture::new();
+    let scope = fixture.0.join("home/workspace");
+    let nested = scope.join("nested");
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(nested.join("data"), b"owned").unwrap();
+    let mut rpc = Rpc::start(&fixture.0, &[]);
+    let source = rpc.call("disk_inspect", json!({"path":scope}));
+    assert_eq!(source["state"], "complete");
+    let mut pending = vec![];
+    for (mode, path) in [("triage", &scope), ("browse", &nested), ("growth", &scope)] {
+        let row = rpc.call(
+            "disk_inspect",
+            json!({"jobId":source["jobId"],"mode":mode,"path":path,"waitMs":0}),
+        );
+        assert_eq!(row["state"], "running", "{row}");
+        assert!(row["jobId"].is_string());
+        assert!(
+            !pending.contains(&row["jobId"]),
+            "duplicate presentation ID {row}"
+        );
+        pending.push(row["jobId"].clone());
+    }
+    let growth = rpc.call("job_status", json!({"jobId":pending[2]}));
+    assert!(growth["history"].is_array(), "{growth}");
+    assert_eq!(growth["growth"]["status"], "no_baseline");
+    let triage = rpc.call("job_status", json!({"jobId":pending[0]}));
+    assert_eq!(triage["root"], json!(scope));
+    assert!(triage["candidates"].is_object());
+    assert!(triage.get("history").is_none());
+    let browse = rpc.call("job_status", json!({"jobId":pending[1]}));
+    assert_eq!(browse["root"], json!(nested));
+    assert_eq!(browse["top"][0]["p"], "data");
+    assert!(browse.get("candidates").is_none());
+    rpc.finish();
+}
+
+#[test]
+fn empty_directory_cleanup_invalidates_persisted_inspection() {
+    let fixture = Fixture::new();
+    let scope = fixture.0.join("home/workspace");
+    let cache = scope.join(".npm/_cacache");
+    fs::create_dir_all(cache.join("a/b")).unwrap();
+    let mut writer = Rpc::start_with_inventory(&fixture.0, &[]);
+    let before = writer.call("disk_inspect", json!({"path":scope}));
+    assert_eq!(before["state"], "complete");
+    writer.finish();
+    let mut cleaner = Rpc::start(&fixture.0, &["--allow-cleanup"]);
+    let hit = cleaner.call("disk_inspect", json!({"path":scope,"refresh":false}));
+    assert_eq!(hit["freshness"], "cached", "{hit}");
+    let receipt = cleaner.call("disk_reclaim", json!({"scope":scope,"mode":"execute"}));
+    assert_eq!(receipt["deletedFiles"], 0, "{receipt}");
+    assert_eq!(receipt["deletedDirs"], 2, "{receipt}");
+    assert_eq!(receipt["cleaned"][0]["p"], ".npm/_cacache");
+    assert!(cache.is_dir() && !cache.join("a").exists());
+    cleaner.finish();
+    let mut reader = Rpc::start(&fixture.0, &[]);
+    let after = reader.call("disk_inspect", json!({"path":scope,"refresh":false}));
+    assert_eq!(after["state"], "complete", "{after}");
+    assert_ne!(after["freshness"], "cached", "{after}");
+    reader.finish();
+}
+
+#[test]
+fn inspect_rejects_a_pre_cleanup_disk_snapshot_even_when_no_job_was_loaded() {
+    let fixture = Fixture::new();
+    let scope = fixture.0.join("home/workspace");
+    let agent_dir = fixture.0.join("agent-scan-override");
+    fs::create_dir(&agent_dir).unwrap();
+    let cache = scope.join(".npm/_cacache");
+    let old = cache.join("before");
+    fs::create_dir_all(&old).unwrap();
+    fs::write(old.join("data"), vec![1; 65536]).unwrap();
+    let mut writer = Rpc::start_with_inventory(&fixture.0, &[]);
+    let before = writer.call("disk_inspect", json!({"path":scope}));
+    assert_eq!(before["state"], "complete");
+    assert!(before["logicalBytes"].as_u64().unwrap() >= 65536);
+    writer.finish();
+
+    // Prove the overlapping snapshot survives a restart before exercising
+    // the boundary, so a missing on-disk cache cannot make this test pass.
+    let mut witness = Rpc::start(&fixture.0, &[]);
+    let saved = witness.call("disk_inspect", json!({"path":scope,"refresh":false}));
+    assert_eq!(saved["freshness"], "cached", "{saved}");
+    assert_eq!(saved["updatedAtMs"], before["updatedAtMs"]);
+    witness.finish();
+
+    // Start a new session with no resident scan for either the cache or
+    // its enclosing workspace. The first call is an exact-path mutation.
+    let mut rpc = Rpc::start(&fixture.0, &["--allow-cleanup"]);
+    let receipt = rpc.call("disk_reclaim", json!({"paths":[cache],"mode":"execute"}));
+    assert_eq!(receipt["deletedFiles"], 1, "{receipt}");
+    assert!(!old.exists());
+    assert!(receipt.get("freshnessWarning").is_none(), "{receipt}");
+    rpc.finish();
+    let boundaries = agent_dir.join("cleanup-freshness/boundaries.json");
+    assert!(boundaries.is_file());
+    let mut rpc = Rpc::start(&fixture.0, &[]);
+    fs::create_dir(scope.join("after")).unwrap();
+    fs::write(scope.join("after/small"), b"new").unwrap();
+    let fresh = rpc.call("disk_inspect", json!({"path":scope,"refresh":false}));
+    assert_eq!(fresh["state"], "complete", "{fresh}");
+    assert_ne!(fresh["freshness"], "cached", "{fresh}");
+    assert!(
+        fresh["top"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["p"] == "after"),
+        "{fresh}"
+    );
+    assert!(fresh["logicalBytes"].as_u64().unwrap() < 65536, "{fresh}");
+    rpc.finish();
+
+    let mut reader = Rpc::start(&fixture.0, &[]);
+    let hit = reader.call("disk_inspect", json!({"path":scope,"refresh":false}));
+    assert_eq!(hit["freshness"], "cached", "{hit}");
+    reader.finish();
+    fs::write(&boundaries, b"{broken").unwrap();
+    fs::rename(scope.join("after"), scope.join("after-corruption")).unwrap();
+    let mut reader = Rpc::start(&fixture.0, &[]);
+    let measured = reader.call("disk_inspect", json!({"path":scope,"refresh":false}));
+    assert_eq!(measured["state"], "complete", "{measured}");
+    assert_ne!(measured["freshness"], "cached");
+    assert!(measured["top"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["p"] == "after-corruption"));
+    reader.finish();
+}
+
+#[test]
+fn inspect_growth_and_resume_use_compact_history() {
+    let fixture = Fixture::new();
+    let mut rpc = Rpc::start(&fixture.0, &[]);
+    let path = fixture.0.join("scope");
+    fs::create_dir(&path).unwrap();
+    fs::write(path.join("initial"), b"data").unwrap();
+    let first = rpc.call("disk_inspect", json!({"path":path,"mode":"growth"}));
+    assert_eq!(first["growth"]["status"], "no_baseline", "{first}");
+    assert_eq!(first["volume"]["path"], json!(path));
+    let file = path.join("added");
+    fs::write(&file, vec![1; 102400]).unwrap();
+    let mut second = rpc.call(
+        "disk_inspect",
+        json!({"path":path,"mode":"growth","waitMs":0}),
+    );
+    if second["state"] == "running" {
+        second = rpc.call("job_status", json!({"jobId":second["jobId"]}));
+    }
+    assert_eq!(second["growth"]["status"], "ready", "{second}");
+    assert_eq!(second["growth"]["baselineIso"], first["updatedIso"]);
+    assert_eq!(second["growth"]["currentIso"], second["updatedIso"]);
+    assert!(second["growth"]["netBytes"].as_i64().unwrap() > 0);
+    assert_eq!(second["growth"]["topGrew"][0]["p"], "added");
+    assert_eq!(second["history"].as_array().unwrap().len(), 2);
+    assert!(second.get("baseline").is_none() && second.get("current").is_none());
+    // Small files beyond the scan's largest-file sample must remain pageable.
+    for i in 0..260 {
+        fs::write(path.join(format!("tiny-{i:03}")), b"x").unwrap();
+    }
+    let capped = rpc.call(
+        "disk_inspect",
+        json!({"jobId":second["jobId"],"mode":"browse","limit":100}),
+    );
+    assert_eq!(capped["top"].as_array().unwrap().len(), 50);
+    assert_eq!(capped["nextOffset"], 50);
+    let page = rpc.call(
+        "disk_inspect",
+        json!({"jobId":second["jobId"],"mode":"browse","offset":259,"limit":2}),
+    );
+    assert_eq!(page["top"][0]["p"], "tiny-257", "{page}");
+    assert_eq!(page["nextOffset"], 261);
+    let last = rpc.call(
+        "disk_inspect",
+        json!({"jobId":second["jobId"],"mode":"browse","offset":261,"limit":2}),
+    );
+    assert_eq!(last["top"].as_array().unwrap().len(), 1);
+    assert_eq!(last["top"][0]["p"], "tiny-259");
+    assert!(last.get("nextOffset").is_none());
+    rpc.finish();
+}
+
+#[test]
+fn exact_paths_obey_activity_and_inspection_failures() {
+    let fixture = Fixture::new();
+    // Keep the executable fixed across requests. Only its inventory changes.
+    use std::os::unix::fs::PermissionsExt;
+    let program = fixture.0.join("fixture-ps");
+    fs::write(
+        &program,
+        r#"#!/bin/sh
+while IFS= read -r row; do
+    [ "$row" = fail ] && exit 1
+    echo "$row"
+done < "${0%/*}/inventory"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut rpc = Rpc::start(&fixture.0, &["--profile", "cleanup", "--allow-cleanup"]);
+    let root = fixture.0.join(".npm/_cacache");
+    fs::create_dir_all(&root).unwrap();
+    let file = root.join("owned");
+    fs::write(&file, b"data").unwrap();
+    let uid = unsafe { libc::getuid() };
+    let inventory = fixture.0.join("inventory");
+    let args = json!({"paths":[root],"mode":"execute"});
+    for (cmd, reason) in [
+        (format!("{uid} /usr/local/bin/npm"), "observed_active"),
+        (
+            format!("{uid} /usr/bin/node /lib/npm/bin/npm-cli.js install"),
+            "observed_active",
+        ),
+        ("fail".into(), "inspection_unavailable"),
+    ] {
+        fs::write(&inventory, format!("{cmd}\n")).unwrap();
+        // Check the fixture itself before exercising the bounded production probe.
+        let probe = Command::new(&program).output().unwrap();
+        assert_eq!(probe.status.success(), cmd != "fail");
+        if probe.status.success() {
+            assert_eq!(probe.stdout, format!("{cmd}\n").as_bytes());
+        }
+        let receipt = rpc.call("disk_reclaim", args.clone());
+        assert_eq!(receipt["retained"][0]["disposition"], reason, "{receipt}");
+        assert_eq!(receipt["deletedFiles"], 0);
+        assert!(file.exists());
+    }
+    fs::write(
+        inventory,
+        format!("{uid} /bin/npm-other\n{uid} node server.js npm\n{uid} codex clean npm cache\n{} /bin/npm\n", uid + 1),
+    )
+    .unwrap();
+    let noop = rpc.call(
+        "disk_reclaim",
+        json!({"paths":[root],"mode":"execute","targetAvailableBytes":1}),
+    );
+    assert_eq!(noop["volume"]["goalReached"], true);
+    assert!(file.exists());
+    let receipt = rpc.call("disk_reclaim", args);
+    assert_eq!(receipt["deletedFiles"], 1, "{receipt}");
+    assert!(!file.exists());
+    rpc.finish();
 }

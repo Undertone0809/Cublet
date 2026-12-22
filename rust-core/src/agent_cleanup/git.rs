@@ -121,6 +121,26 @@ fn path_output(mut bytes: Vec<u8>) -> Result<PathBuf, String> {
     }
     Ok(PathBuf::from(OsString::from_vec(bytes)))
 }
+const MISSING_INDEX: &str = "Git index missing; repository provenance unverified; cache retained";
+
+// An empty ls-files result cannot distinguish a new repository from a lost
+// index. Require a symbolic HEAD pointing at an unborn branch, no other refs,
+// and no commits reachable from reflogs. Errors are never evidence of absence.
+fn verify_unborn(scope: &Path) -> Result<(), String> {
+    let probe = |args: &[&str]| {
+        let args: Vec<_> = args.iter().map(OsStr::new).collect();
+        command(scope, &args).map_err(|_| MISSING_INDEX.to_owned())
+    };
+    let head = probe(&["symbolic-ref", "--quiet", "HEAD"])?;
+    if !head.starts_with(b"refs/heads/")
+        || !probe(&["for-each-ref", "--count=1"])?.is_empty()
+        || !probe(&["rev-list", "--all", "--reflog", "--max-count=1"])?.is_empty()
+    {
+        return Err(MISSING_INDEX.into());
+    }
+    Ok(())
+}
+
 impl Tracked {
     // Only projects observations already made by load; no additional I/O.
     pub(super) fn observation(&self) -> Observation {
@@ -201,6 +221,9 @@ impl Tracked {
             ],
         )?)?;
         let before = signature(&index)?;
+        if before.is_none() {
+            verify_unborn(scope)?;
+        }
         // Enumerate from the repository ROOT without a literal scoped pathspec.
         // Git's name matching is not APFS case/Unicode alias matching.
         let bytes = command(
@@ -287,6 +310,25 @@ impl Tracked {
     pub(super) fn contains(&self, path: &Path, identity: &Identity) -> bool {
         self.paths.contains(path) || self.identities.contains(&(identity.dev, identity.ino))
     }
+    // A lost index can make git ls-files succeed with an empty result.
+    // Never downgrade a previously observed cache repository to that state.
+    pub(super) fn revalidate_cache(&mut self) -> Result<(), String> {
+        let previous = self.anchor.clone();
+        self.revalidate()?;
+        if let Some((marker, _, index, before)) = previous {
+            let Some((current_marker, _, current_index, after)) = &self.anchor else {
+                return Err("Git repository disappeared; cache retained".into());
+            };
+            if &marker != current_marker
+                || &index != current_index
+                || (before.is_some() && after.is_none())
+            {
+                return Err("Git index or repository binding lost; cache retained".into());
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn revalidate(&mut self) -> Result<bool, String> {
         let reload = match &self.anchor {
             None => true,
@@ -296,6 +338,10 @@ impl Tracked {
         };
         if reload {
             *self = Self::load(&self.scope)?;
+        } else if matches!(self.anchor, Some((_, _, _, None))) {
+            // A ref can be created without changing either the top-level
+            // .git directory signature or the absent index.
+            verify_unborn(&self.scope)?;
         }
         Ok(reload)
     }
@@ -431,6 +477,56 @@ mod tests {
             std::panic::resume_unwind(error);
         }
     }
+    #[test]
+    fn missing_index_before_inventory_retains_committed_cache_file() {
+        let path = fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("cublet-missing-index-{}", id().unwrap()));
+        let cache = path.join(".npm/_cacache");
+        fs::create_dir_all(&cache).unwrap();
+        let result = std::panic::catch_unwind(|| {
+            let git = |args: &[&str]| {
+                let args: Vec<_> = args.iter().map(OsStr::new).collect();
+                command(&path, &args).unwrap();
+            };
+            git(&["init", "--quiet", "--template="]);
+            let file = cache.join("tracked");
+            fs::write(&file, b"committed source").unwrap();
+            git(&["add", "-f", ".npm/_cacache/tracked"]);
+            git(&[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "--no-gpg-sign",
+                "--quiet",
+                "-m",
+                "fixture",
+            ]);
+            fs::remove_file(path.join(".git/index")).unwrap();
+            let cancel = AtomicBool::new(false);
+            let error = super::super::ecosystem::inventory(&cache, &cancel)
+                .err()
+                .unwrap();
+            assert_eq!(error, MISSING_INDEX);
+            let service = AgentCleanup::new(path.join("journal"), true).unwrap();
+            let receipt = service
+                .reclaim(&json!({"paths":[cache],"mode":"execute"}), &cancel)
+                .unwrap();
+            assert_eq!(receipt["deletedFiles"], 0);
+            assert_eq!(receipt["retained"][0]["reason"], MISSING_INDEX);
+            assert_eq!(fs::read(&file).unwrap(), b"committed source");
+            // A symbolic HEAD alone isn't sufficient if another branch exists.
+            git(&["symbolic-ref", "HEAD", "refs/heads/new-unborn"]);
+            assert_eq!(Tracked::load(&cache).err().unwrap(), MISSING_INDEX);
+        });
+        fs::remove_dir_all(&path).unwrap();
+        if let Err(error) = result {
+            std::panic::resume_unwind(error);
+        }
+    }
+
     #[test]
     fn operator_git_program_rejects_relative_and_nonexecutables() {
         assert!(validate_program(Path::new("git")).is_err());

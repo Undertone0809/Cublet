@@ -76,6 +76,94 @@ fn delta(path: &Path, recursive: bool) -> fsevents::Delta {
     d
 }
 #[test]
+fn desktop_seed_beats_orphaned_agent_json_and_only_older_agent_trees() {
+    let f = Fixture::new();
+    let root = f.0.join("scope");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("data"), b"desktop").unwrap();
+    let (_, tree, cache) = full(&root);
+    let desktop = f.0.join("disk-scans/cache.json");
+    let agent = f.0.join("agent-disk-scans/cache.json");
+    drop(cache_process_lock_at(desktop.parent().unwrap(), false).unwrap());
+    fs::create_dir(agent.parent().unwrap()).unwrap();
+    let bytes = bounded_cache_bytes(&cache, MAX_CACHE_FILE_BYTES).unwrap();
+    fs::write(&desktop, &bytes).unwrap();
+    let mut stale = cache.clone();
+    stale.snapshot.scan_id = "old-agent".into();
+    stale.snapshot.updated_at_ms -= 1;
+    fs::write(
+        &agent,
+        bounded_cache_bytes(&stale, MAX_CACHE_FILE_BYTES).unwrap(),
+    )
+    .unwrap();
+    let local = read_reopened_cache_at(&agent, &cache.key, false).unwrap();
+    let prefer =
+        |snapshot: &DiskScan| desktop_seed_at(&desktop, &cache.key, Some((&agent, snapshot)));
+    assert!(prefer(&local.value.snapshot).is_none());
+    let cubt = desktop.with_extension("tree.cubt");
+    tree.save(&cubt, 64 * MIB).unwrap();
+    let modified = |path: &Path| fs::metadata(path).unwrap().modified().unwrap();
+    let before = (modified(&desktop), modified(&cubt));
+    let seed = prefer(&local.value.snapshot).unwrap();
+    assert_eq!(seed.cache.snapshot.scan_id, cache.snapshot.scan_id);
+    assert_eq!(
+        CompactTree::load(&cubt).unwrap().meta.scan_id,
+        cache.snapshot.scan_id
+    );
+    drop(seed);
+    let mut newer = cache.snapshot.clone();
+    newer.updated_at_ms += 1;
+    assert!(prefer(&newer).is_some(), "no agent tree");
+    fs::copy(&cubt, agent.with_extension("tree.cubt")).unwrap();
+    assert!(prefer(&local.value.snapshot).is_some());
+    assert!(prefer(&cache.snapshot).is_none(), "equal timestamps");
+    assert!(prefer(&newer).is_none(), "newer agent tree");
+    assert_eq!((modified(&desktop), modified(&cubt)), before);
+    assert_eq!(fs::read(desktop).unwrap(), bytes);
+}
+
+#[test]
+fn desktop_seed_patches_without_an_agent_predecessor_even_on_empty_delta() {
+    let f = Fixture::new();
+    let root = &f.0;
+    fs::write(root.join("data"), [0u8; 512]).unwrap();
+    let key = cache_key(std::slice::from_ref(root), true);
+    let first = fixture_run(root);
+    scan(
+        first.clone(),
+        vec![root.clone()],
+        scan_workers(),
+        &key,
+        true,
+    );
+    let tree = first.compact.tree.lock().unwrap().clone().unwrap();
+    let cache = Cache {
+        version: CACHE_VERSION,
+        key: key.clone(),
+        snapshot: first.snapshot.lock().unwrap().clone(),
+        index: first.index.lock().unwrap().clone(),
+        index_complete: first.index_complete.load(Ordering::Relaxed),
+        file_details: first.file_details.lock().unwrap().clone(),
+    };
+    assert!(!cache_file(&key).unwrap().exists());
+    for changed in [false, true] {
+        let mut event = delta(root, false);
+        if changed {
+            fs::write(root.join("new"), [0u8; 2048]).unwrap();
+        } else {
+            event.dirty_dirs.clear();
+        }
+        let run = fixture_run(root);
+        apply_delta(&run, tree.clone(), cache.clone(), event, true).unwrap();
+        assert!(run.compact.unchanged_from.lock().unwrap().is_none());
+        assert!(!run.compact.details_pending.load(Ordering::Acquire));
+        let snapshot = run.snapshot.lock().unwrap();
+        assert_eq!(snapshot.scan_method, "incremental");
+        assert_eq!(snapshot.logical_bytes, if changed { 2560 } else { 512 });
+    }
+}
+
+#[test]
 fn eof_closes_admission_and_only_joins_completed_publications() {
     let f = Fixture::new();
     let running = fixture_run(&f.0);
@@ -153,7 +241,7 @@ fn rejected_background_patch_keeps_memory_only_predecessor_navigable() {
         } else {
             event.dirty_dirs.insert(f.0.join("../outside"));
         }
-        assert!(apply_delta(&next, tree, cache.clone(), event).is_err());
+        assert!(apply_delta(&next, tree, cache.clone(), event, false).is_err());
         finish_run(&cache.key, &next);
         assert!(old.compact.memory_only.load(Ordering::Acquire));
         assert!(old.compact.has_tree());
@@ -431,7 +519,7 @@ fn paired(root: &Path, mutate: impl FnOnce() -> fsevents::Delta) -> (Arc<Run>, A
     let cache = read_reopened_cache_at(&path, &key, false).unwrap().value;
     let tree = previous_tree(&path, &cache.snapshot.scan_id).unwrap();
     let aliases = tree.meta.hardlink_aliases.len();
-    apply_delta(&next, tree, cache, delta).unwrap();
+    apply_delta(&next, tree, cache, delta, false).unwrap();
     finish_run(&key, &next);
     let elapsed = start.elapsed();
     let s = next.snapshot.lock().unwrap().clone();
@@ -1014,7 +1102,7 @@ fn background_publishes_in_memory_and_preserves_only_the_pinned_day_anchor() {
             index_complete: false,
         };
         let tree = previous_tree(&path, &header.snapshot.scan_id).unwrap();
-        apply_delta(&next, tree, header, event).unwrap();
+        apply_delta(&next, tree, header, event, false).unwrap();
         assert!(prior.compact.has_tree());
         finish_run(&key, &next);
         assert!(prior.compact.tree.lock().unwrap().is_none());
@@ -1122,7 +1210,7 @@ fn quiet_reopen_shares_lazy_rows_and_recovers_evicted_companions() {
         }
         let mut event = delta(root, false);
         event.dirty_dirs.clear();
-        apply_delta(&next, tree, cache, event).unwrap();
+        apply_delta(&next, tree, cache, event, false).unwrap();
         finish_run(&key, &next);
         assert!(!next.snapshot.lock().unwrap().history_save_failed);
         assert!(Arc::ptr_eq(

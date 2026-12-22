@@ -83,16 +83,26 @@ async function connect(args) {
   return async (name, args) => {
     const response = await request('tools/call', { name, arguments: args });
     assert.equal(response.isError, false, response.content[0].text);
-    return response.structuredContent ?? JSON.parse(response.content[0].text);
+    assert.equal(response.structuredContent, undefined);
+    assert.equal(response.content.length, 1);
+    return JSON.parse(response.content[0].text);
   };
 }
-async function scan(call, path, allowProtected = false) {
-  const { jobId } = await call('scan', { path, allowProtected });
+async function finish(call, response, label) {
+  if (response.state !== 'running') return response;
+  const { jobId } = response;
+  assert(jobId);
   return waitFor(async () => {
-    const response = await call('scan_poll', { jobId, limit: 1 });
-    assert(!['failed', 'cancelled'].includes(response.status), JSON.stringify(response));
-    return response.status === 'complete' && response.current;
-  }, `MCP scan of ${basename(path)}`);
+    const next = await call('job_status', { jobId, waitMs: 1000 });
+    return next.state !== 'running' && next;
+  }, label);
+}
+async function scan(call, path, allowProtected = false) {
+  const response = await finish(call, await call('disk_inspect', {
+    path, allowProtected, mode: 'growth', refresh: true, limit: 1,
+  }), `MCP scan of ${basename(path)}`);
+  assert.equal(response.state, 'complete', JSON.stringify(response));
+  return response;
 }
 const button = name => page.getByRole('button', { name, exact: true });
 const dialog = () => page.getByRole('dialog', { name: 'MCP 扫描记录' });
@@ -171,8 +181,11 @@ try {
   const advanced = await connect([]);
 
   step = 'entry and a cleanup with zero filesystem changes';
-  const noop = await cleanup('reclaim_space', { scope: repo, targetAvailableBytes: 1 });
-  assert.equal(noop.executionEvidence.state, 'no_op');
+  const noop = await finish(cleanup, await cleanup('disk_reclaim', {
+    scope: repo, mode: 'execute', targetAvailableBytes: 1,
+  }), 'already satisfied cleanup');
+  assert.equal(noop.deletedFiles, 0);
+  assert.equal(noop.volume.goalReached, true);
   await launch();
   await screenshot('01-growth-entry');
   await button('MCP 扫描记录').click();
@@ -195,34 +208,24 @@ try {
   assert.equal(single.comparison, null, 'A different protection policy is not a baseline');
   await screenshot('03-first-scan');
 
-  step = 'real compact-profile cleanup and post-cleanup audit';
+  step = 'cleanup profile execution and explicit MCP history refresh';
   const artifactBytes = await allocation(artifact);
-  const targetAvailableBytes = (await available()) + 32 * MiB;
-  let outcome = await cleanup('reclaim_space', { scope: repo, targetAvailableBytes });
-  const operationId = outcome.operationId;
-  await waitFor(async () => {
-    if (['completed', 'partial', 'failed', 'cancelled', 'interrupted'].includes(outcome.state)) return true;
-    outcome = await cleanup('cleanup_status', { operationId, waitMs: 500 });
-    return false;
-  }, 'cleanup completion');
-  let cleanupEvidence = 'compact profile cleanup and automatic audit';
-  if (outcome.diagnostics?.samples?.some(sample => sample.code === 'candidate_inspection_unavailable')) {
+  const outcome = await finish(cleanup, await cleanup('disk_reclaim', {
+    scope: repo, mode: 'execute', providers: ['rust_target'], waitMs: 0,
+  }), 'cleanup completion');
+  let cleanupEvidence = 'cleanup profile and explicit disk_inspect refresh';
+  if (outcome.retained?.some(item => item.disposition === 'inspection_unavailable')) {
     assert.equal(outcome.deletedFiles, 0);
     assert.equal(await allocation(artifact), artifactBytes);
     assert.deepEqual(await readHistory(), single, 'A refused cleanup did not publish a new scan');
-    await writeFile(join(evidence, 'compact-refusal.json'), JSON.stringify(outcome, null, 2));
-    cleanupEvidence = 'compact profile safely refused; fixture artifact removed by the test, with a real advanced MCP rescan';
+    await writeFile(join(evidence, 'cleanup-refusal.json'), JSON.stringify(outcome, null, 2));
+    cleanupEvidence = 'inspection unavailable; fixture artifact removed by the test before disk_inspect';
     await rm(artifact);
-    await scan(advanced, repo);
   } else {
     assert.equal(outcome.deletedAllocatedBytes, artifactBytes, JSON.stringify(outcome));
-    assert.equal(outcome.completion.nextAction, 'report_result');
-    await waitFor(async () => {
-      const state = (await cleanup('cleanup_status', { operationId, waitMs: 0 })).verification;
-      assert(!['deferred', 'failed', 'cancelled'].includes(state?.state), JSON.stringify(state));
-      return state?.state === 'complete' && state.fresh;
-    }, 'durable MCP scan publication');
   }
+  const refreshed = await scan(advanced, repo);
+  assert.equal(refreshed.growth.reducedBytes, artifactBytes);
   await assert.rejects(lstat(artifact), { code: 'ENOENT' });
   assert.deepEqual(await readFile(source), sourceBytes);
   assert.equal(git('rev-parse', 'HEAD'), gitHead);
