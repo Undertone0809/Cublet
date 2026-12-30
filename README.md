@@ -1,6 +1,6 @@
 # Cublet
 
-[简体中文](README.zh-CN.md) · [Website](https://cublet.cc/) · [MCP Setup](https://cublet.cc/mcp-disk-cleaner/) · [Benchmarks](https://cublet.cc/benchmarks/agent-mcp-vs-shell-cleanup/) · [Issues](https://github.com/Undertone0809/Cublet/issues)
+[简体中文](README.zh-CN.md) · [Website](https://cublet.cc/) · [MCP Setup](https://cublet.cc/mcp-disk-cleaner/) · [Benchmarks](https://cublet.cc/benchmarks/agent-mcp-vs-shell-cleanup/) · [Issues](https://github.com/Undertone0809/Cublet/issues) · [X (@zeewasd)](https://x.com/zeewasd)
 
 **See what silently grew on your Mac — and let Claude Code or Codex clean build caches safely over local MCP.**
 
@@ -165,8 +165,10 @@ The Rust documentation component provides the standard library license files inc
 
 ## Contribute
 
-Found Cublet useful or want support for another build cache (such as Bazel, Maven, Poetry, or `sccache`)? Star the repository, [open an issue](https://github.com/Undertone0809/Cublet/issues/new/choose), or join the discussion on [LINUX DO](https://linux.do).
+Found Cublet useful or want support for another build cache (such as Bazel, Maven, Poetry, or `sccache`)? Star the repository, [open an issue](https://github.com/Undertone0809/Cublet/issues/new/choose), or share feedback with [@zeewasd on X](https://x.com/zeewasd).
 
 Read [CONTRIBUTING.md](CONTRIBUTING.md) for tests and issue guidelines. Report vulnerabilities using the [private reporting instructions](SECURITY.md). Cublet is an independent project.
 
 Cublet’s own code uses the [MIT License](LICENSE). The source and distributions retain [third-party notices](THIRD_PARTY_NOTICES.md).
+
+Community: [LINUX DO](https://linux.do)
