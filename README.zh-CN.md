@@ -1,6 +1,6 @@
 # Cublet
 
-[English](README.md) · [中文官网](https://cublet.cc/zh/) · [MCP 接入指南](https://cublet.cc/zh/mcp-disk-cleaner/) · [APFS 基准测试](https://cublet.cc/zh/benchmarks/agent-mcp-vs-shell-cleanup/) · [提 Issue / 反馈](https://github.com/Undertone0809/Cublet/issues) · [X (@zeewasd)](https://x.com/zeewasd) · [LINUX DO](https://linux.do)
+[English](README.md) · [中文官网](https://cublet.cc/zh/) · [MCP 接入指南](https://cublet.cc/zh/mcp-disk-cleaner/) · [APFS 基准测试](https://cublet.cc/zh/benchmarks/agent-mcp-vs-shell-cleanup/) · [提 Issue / 反馈](https://github.com/Undertone0809/Cublet/issues) · [X (@zeewasd)](https://x.com/zeewasd)
 
 **看清 Mac 上究竟是什么在悄悄暴涨，让 Claude Code 或 Codex 通过本机 MCP 安全清理构建缓存。**
 
@@ -161,8 +161,10 @@ Rust 文档组件提供应用包中附带的标准库许可证文件。本地应
 
 ## 参与贡献
 
-如果 Cublet 帮到了你，或希望支持更多构建缓存（如 Bazel、Maven、Poetry 或 `sccache`），欢迎点个 Star、[提交 Issue](https://github.com/Undertone0809/Cublet/issues/new/choose)，或在 [X (@zeewasd)](https://x.com/zeewasd)、[LINUX DO 社区](https://linux.do) 直接交流反馈。
+如果 Cublet 帮到了你，或希望支持更多构建缓存（如 Bazel、Maven、Poetry 或 `sccache`），欢迎点个 Star、[提交 Issue](https://github.com/Undertone0809/Cublet/issues/new/choose) 或在 [X (@zeewasd)](https://x.com/zeewasd) 直接交流反馈。
 
 [CONTRIBUTING.md](CONTRIBUTING.md) 说明测试与问题反馈方式。安全漏洞请按照[私密报告说明](SECURITY.md)提交。Cublet 是独立项目。
 
 Cublet 自有代码使用 [MIT 许可证](LICENSE)。源码与发行包保留相应的[第三方声明](THIRD_PARTY_NOTICES.md)。
+
+社区：[LINUX DO](https://linux.do)
